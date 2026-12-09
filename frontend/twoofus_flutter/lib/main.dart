@@ -6,6 +6,7 @@ import 'screens/splash_screen.dart';
 import 'services/api_service.dart';
 import 'services/call_notification_service.dart';
 import 'services/fcm_client_service.dart';
+import 'services/local_database_service.dart';
 import 'services/security_service.dart';
 import 'services/call_service.dart';
 import 'theme/app_theme.dart';
@@ -56,6 +57,11 @@ Future<bool> initFirebaseAndFcm({
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await ThemeController.init();
+  try {
+    await LocalDatabaseService.instance.preparePrivateCache();
+  } catch (_) {
+    // The online app can still run if the offline database is unavailable.
+  }
   await ApiService.initServerConfig();
   try {
     await CallNotificationService.instance.initialize();

@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'api_service.dart';
 import '../utils/session.dart';
 
@@ -177,6 +178,10 @@ class E2EEService {
         _keyChangedRecently[partnerId] = true;
         // Invalidate safety verification because key fingerprint has changed
         await setPartnerVerified(partnerId, false);
+        await prefs.setBool('e2ee_key_changed_$partnerId', true);
+      }
+      if (prefs.getBool('e2ee_key_changed_$partnerId') == true) {
+        _keyChangedRecently[partnerId] = true;
       }
       try {
         await _storage.write(key: 'e2ee_peer_pubkey_$partnerId', value: pubKey);
@@ -229,7 +234,7 @@ class E2EEService {
       }
       return buffer.toString();
     } catch (e) {
-      return "04829 19381 74920 41551 93841 02749 10834 91823 49012 83749 10293 84710";
+      return '';
     }
   }
 
@@ -502,6 +507,10 @@ class E2EEService {
   static Future<void> setPartnerVerified(int partnerId, bool verified) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool('e2ee_verified_$partnerId', verified);
+    if (verified) {
+      await prefs.remove('e2ee_key_changed_$partnerId');
+      _keyChangedRecently.remove(partnerId);
+    }
   }
 
   // ── Key Change Detection & Warning State ─────────────────────────────────

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
@@ -58,9 +59,11 @@ class _VideoPlayerDialogState extends State<VideoPlayerDialog> {
       }
 
       Uint8List videoBytesToPlay = rawBytes;
-      if (widget.media != null && widget.media!.isEncrypted &&
-          widget.media!.encryptedMediaKey != null && widget.media!.encryptionNonce != null) {
-        final media = widget.media!;
+      final media = widget.media;
+      if (media != null && media.isEncrypted) {
+        if (media.encryptedMediaKey == null || media.encryptionNonce == null) {
+          throw const FormatException('Video encryption details are missing.');
+        }
         final myId = await Session.getUserId();
         final cachedPartnerId = await Session.getCachedPartnerId();
         final partnerId = (myId != null && media.senderId == myId)
@@ -70,34 +73,37 @@ class _VideoPlayerDialogState extends State<VideoPlayerDialog> {
                 : media.senderId);
         final partnerPubKey = await E2EEService.getPartnerPublicKey(partnerId, token: effectiveToken);
 
-        if (partnerPubKey != null && partnerPubKey.isNotEmpty) {
-          final decrypted = await E2EEService.decryptMediaBytes(
-            encryptedFileBytes: rawBytes,
-            encryptedMediaKeyBundleJson: media.encryptedMediaKey!,
-            nonceBase64: media.encryptionNonce!,
-            remotePublicKeyBase64: partnerPubKey,
-          );
-          if (decrypted != null) {
-            videoBytesToPlay = decrypted;
-          }
+        if (partnerPubKey == null || partnerPubKey.isEmpty) {
+          throw const FormatException('Partner security key is unavailable.');
         }
+        final decrypted = await E2EEService.decryptMediaBytes(
+          encryptedFileBytes: rawBytes,
+          encryptedMediaKeyBundleJson: media.encryptedMediaKey!,
+          nonceBase64: media.encryptionNonce!,
+          remotePublicKeyBase64: partnerPubKey,
+        );
+        if (decrypted == null) throw const FormatException('Could not decrypt video.');
+        videoBytesToPlay = decrypted;
       }
 
-      final tempDir = Directory.systemTemp;
-      final file = File("${tempDir.path}/video_cache_${DateTime.now().millisecondsSinceEpoch}.mp4");
-      await file.writeAsBytes(videoBytesToPlay);
-
-      if (await file.exists()) {
+      if (!mounted) return;
+      final tempDir = await Directory.systemTemp.createTemp('twoofus_playback_');
+      final file = File('${tempDir.path}/video.mp4');
+      try {
+        await file.writeAsBytes(videoBytesToPlay);
+        if (!mounted) return;
         _localVideoFile = file;
-        _controller = VideoPlayerController.file(file);
-        await _controller!.initialize();
-        if (mounted) {
-          setState(() {
-            _isInitialized = true;
-          });
-          _controller!.play();
+      } finally {
+        if (_localVideoFile != file) {
+          await tempDir.delete(recursive: true);
         }
       }
+      final controller = VideoPlayerController.file(file);
+      _controller = controller;
+      await controller.initialize();
+      if (!mounted) return;
+      setState(() => _isInitialized = true);
+      await controller.play();
     } catch (e) {
       if (mounted) {
         setState(() {
@@ -113,17 +119,20 @@ class _VideoPlayerDialogState extends State<VideoPlayerDialog> {
     if (widget.media?.isViewOnce == true) {
       SecurityService.disableSecureScreen();
     }
-    _controller?.dispose();
-    if (_localVideoFile != null && _localVideoFile!.existsSync()) {
-      try {
-        final len = _localVideoFile!.lengthSync();
-        if (len > 0) {
-          _localVideoFile!.writeAsBytesSync(Uint8List(len)); // overwrite with zeros
-        }
-        _localVideoFile!.deleteSync();
-      } catch (_) {}
-    }
+    unawaited(_disposePlayback());
     super.dispose();
+  }
+
+  Future<void> _disposePlayback() async {
+    try {
+      await _controller?.dispose();
+    } finally {
+      try {
+        await _localVideoFile?.parent.delete(recursive: true);
+      } on FileSystemException {
+        // The operating system may already have removed temporary files.
+      }
+    }
   }
 
   @override

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:math';
 import 'package:audioplayers/audioplayers.dart';
@@ -33,7 +34,7 @@ class _AudioWaveformPlayerBubbleState extends State<AudioWaveformPlayerBubble> {
   Duration _position = Duration.zero;
   bool _isLoading = false;
   double _playbackRate = 1.0;
-  String? _localDecryptedPath;
+  Directory? _playbackDirectory;
   late final List<double> _waveformSamples;
 
   @override
@@ -55,6 +56,7 @@ class _AudioWaveformPlayerBubbleState extends State<AudioWaveformPlayerBubble> {
     });
 
     _player.onPlayerComplete.listen((_) {
+      unawaited(_removePlaybackFiles());
       if (mounted) {
         setState(() {
           _playerState = PlayerState.completed;
@@ -66,8 +68,27 @@ class _AudioWaveformPlayerBubbleState extends State<AudioWaveformPlayerBubble> {
 
   @override
   void dispose() {
-    _player.dispose();
+    unawaited(_disposePlayer());
     super.dispose();
+  }
+
+  Future<void> _disposePlayer() async {
+    try {
+      await _player.dispose();
+    } finally {
+      await _removePlaybackFiles();
+    }
+  }
+
+  Future<void> _removePlaybackFiles() async {
+    final directory = _playbackDirectory;
+    _playbackDirectory = null;
+    if (directory == null) return;
+    try {
+      await directory.delete(recursive: true);
+    } on FileSystemException {
+      // The operating system may already have removed temporary files.
+    }
   }
 
   List<double> _generateWaveformSamples(int seed, int size) {
@@ -81,27 +102,15 @@ class _AudioWaveformPlayerBubbleState extends State<AudioWaveformPlayerBubble> {
   }
 
   Future<String?> _getDecryptedFilePath() async {
-    if (_localDecryptedPath != null && File(_localDecryptedPath!).existsSync()) {
-      return _localDecryptedPath;
-    }
-
-    final tempDir = Directory.systemTemp;
-    final cachedPath = "${tempDir.path}/voice_${widget.media.id}.m4a";
-    final cachedFile = File(cachedPath);
-    if (cachedFile.existsSync() && cachedFile.lengthSync() > 0) {
-      _localDecryptedPath = cachedPath;
-      return cachedPath;
-    }
-
     final fileUrl = ApiService.getMediaFileUrl(widget.media.id);
     final effectiveToken = widget.token.isNotEmpty ? widget.token : (await Session.getToken() ?? '');
     final rawBytes = await ApiService.fetchAuthenticatedBytes(fileUrl, effectiveToken);
     if (rawBytes == null) return null;
 
     Uint8List fileBytesToPlay = rawBytes;
-    if (widget.media.isEncrypted &&
-        widget.media.encryptedMediaKey != null &&
-        widget.media.encryptionNonce != null) {
+    if (widget.media.isEncrypted) {
+      if (widget.media.encryptedMediaKey == null ||
+          widget.media.encryptionNonce == null) return null;
       final myId = await Session.getUserId();
       final cachedPartnerId = await Session.getCachedPartnerId();
       final partnerId = (myId != null && widget.media.senderId == myId)
@@ -111,25 +120,36 @@ class _AudioWaveformPlayerBubbleState extends State<AudioWaveformPlayerBubble> {
               : widget.media.senderId);
 
       final partnerPubKey = await E2EEService.getPartnerPublicKey(partnerId, token: effectiveToken);
-      if (partnerPubKey != null && partnerPubKey.isNotEmpty) {
-        final decrypted = await E2EEService.decryptMediaBytes(
-          encryptedFileBytes: rawBytes,
-          encryptedMediaKeyBundleJson: widget.media.encryptedMediaKey!,
-          nonceBase64: widget.media.encryptionNonce!,
-          remotePublicKeyBase64: partnerPubKey,
-        );
-        if (decrypted != null) {
-          fileBytesToPlay = decrypted;
-        }
-      }
+      if (partnerPubKey == null || partnerPubKey.isEmpty) return null;
+      final decrypted = await E2EEService.decryptMediaBytes(
+        encryptedFileBytes: rawBytes,
+        encryptedMediaKeyBundleJson: widget.media.encryptedMediaKey!,
+        nonceBase64: widget.media.encryptionNonce!,
+        remotePublicKeyBase64: partnerPubKey,
+      );
+      if (decrypted == null) return null;
+      fileBytesToPlay = decrypted;
     }
 
-    await cachedFile.writeAsBytes(fileBytesToPlay);
-    _localDecryptedPath = cachedPath;
-    return cachedPath;
+    if (!mounted) return null;
+    final directory = await Directory.systemTemp.createTemp('twoofus_playback_');
+    final file = File('${directory.path}/voice.m4a');
+    try {
+      await file.writeAsBytes(fileBytesToPlay);
+      if (mounted) {
+        _playbackDirectory = directory;
+        return file.path;
+      }
+      return null;
+    } finally {
+      if (_playbackDirectory != directory) {
+        await directory.delete(recursive: true);
+      }
+    }
   }
 
   Future<void> _togglePlayPause() async {
+    if (_isLoading) return;
     HapticFeedback.selectionClick();
     if (_playerState == PlayerState.playing) {
       await _player.pause();
@@ -144,11 +164,12 @@ class _AudioWaveformPlayerBubbleState extends State<AudioWaveformPlayerBubble> {
     setState(() => _isLoading = true);
     try {
       final path = await _getDecryptedFilePath();
-      if (path != null && File(path).existsSync()) {
+      if (mounted && path != null) {
         await _player.setPlaybackRate(_playbackRate);
-        await _player.play(DeviceFileSource(path));
+        if (mounted) await _player.play(DeviceFileSource(path));
       }
     } catch (e) {
+      await _removePlaybackFiles();
       if (kDebugMode) print("[AudioWaveformPlayerBubble] playback error: $e");
     } finally {
       if (mounted) setState(() => _isLoading = false);

@@ -59,8 +59,7 @@ void main() {
       await tester.tap(find.byKey(const Key('key_changed_verify_button')));
       await tester.pump();
 
-      // Warning cleared after initiating verification
-      expect(E2EEService.hasKeyChangedRecently(99), isFalse);
+      expect(E2EEService.hasKeyChangedRecently(99), isTrue);
 
       CallService.stopIncomingCallWatcher();
       SecurityService.cancelInactivityTimer();
@@ -108,7 +107,7 @@ void main() {
       await tester.tap(find.byKey(const Key('key_changed_verify_button')));
       await tester.pump();
 
-      expect(E2EEService.hasKeyChangedRecently(99), isFalse);
+      expect(E2EEService.hasKeyChangedRecently(99), isTrue);
 
       CallService.stopIncomingCallWatcher();
       SecurityService.cancelInactivityTimer();
@@ -153,6 +152,47 @@ void main() {
       CallSignalingClient.instance.disconnect();
       await tester.pumpWidget(const SizedBox());
       await tester.pump(const Duration(milliseconds: 200));
+    });
+
+    testWidgets('Chat offers reconnect and keeps a new draft when retrying', (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      SharedPreferences.setMockInitialValues({'user_id': 1, 'username': 'Alice'});
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeController.buildThemeData(AppTheme.defaultTheme),
+          home: const ChatScreen(partnerId: 75, partnerName: 'Bob'),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('Could not connect'), findsOneWidget);
+      expect(find.text('Reconnect'), findsOneWidget);
+
+      final composer = find.byWidgetPredicate(
+        (widget) => widget is TextField && widget.decoration?.hintText == 'Send a message…',
+      );
+      await tester.enterText(composer, 'First message');
+      await tester.pump();
+      await tester.tap(find.byTooltip('Send message'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('First message'), findsOneWidget);
+      expect(find.text('Tap to retry'), findsOneWidget);
+
+      await tester.enterText(composer, 'My new draft');
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Tap to retry').hitTestable());
+      await tester.pump();
+      expect(tester.widget<TextField>(composer).controller!.text, 'My new draft');
+
+      await tester.pumpWidget(const SizedBox());
+      CallService.stopIncomingCallWatcher();
+      CallSignalingClient.instance.disconnect();
+      SecurityService.cancelInactivityTimer();
+      await tester.pump(const Duration(milliseconds: 300));
     });
 
     test('3. Peer public key is migrated from SharedPreferences to FlutterSecureStorage', () async {

@@ -1,4 +1,9 @@
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:path/path.dart' as p;
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:twoofus_flutter/models/message.dart';
 import 'package:twoofus_flutter/models/media.dart';
@@ -8,6 +13,64 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   sqfliteFfiInit();
   databaseFactory = databaseFactoryFfi;
+  FlutterSecureStorage.setMockInitialValues({});
+  late Directory testDirectory;
+
+  setUpAll(() async {
+    testDirectory = await Directory.systemTemp.createTemp('twoofus_cache_test_');
+    await databaseFactory.setDatabasesPath(testDirectory.path);
+  });
+
+  tearDownAll(() async {
+    final db = await LocalDatabaseService.instance.database;
+    await db.close();
+    await testDirectory.delete(recursive: true);
+  });
+
+  test('Upgrade removes both copies of the old plaintext message cache', () async {
+    final path = p.join(testDirectory.path, 'twoofus_local_cache.db');
+    final legacy = await databaseFactory.openDatabase(
+      path,
+      options: OpenDatabaseOptions(
+        version: 1,
+        onCreate: (db, _) async {
+          await db.execute('''
+            CREATE TABLE messages (
+              id INTEGER PRIMARY KEY, sender_id INTEGER NOT NULL,
+              receiver_id INTEGER NOT NULL, content TEXT NOT NULL,
+              created_at TEXT NOT NULL
+            )
+          ''');
+          await db.execute('''
+            CREATE TABLE call_logs (
+              id INTEGER PRIMARY KEY, caller_id INTEGER, receiver_id INTEGER,
+              call_type TEXT, status TEXT, duration_seconds INTEGER, created_at TEXT
+            )
+          ''');
+          await db.insert('messages', {
+            'id': 99,
+            'sender_id': 1,
+            'receiver_id': 2,
+            'content': 'legacy secret',
+            'created_at': DateTime.now().toIso8601String(),
+          });
+        },
+      ),
+    );
+    await legacy.close();
+    SharedPreferences.setMockInitialValues({
+      'cached_msg_body_99': 'legacy secret',
+      'username': 'Alice',
+    });
+
+    await LocalDatabaseService.instance.preparePrivateCache();
+
+    final db = await LocalDatabaseService.instance.database;
+    expect(await db.query('messages'), isEmpty);
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.containsKey('cached_msg_body_99'), isFalse);
+    expect(prefs.getString('username'), 'Alice');
+  });
 
   group('LocalDatabaseService Tests', () {
     setUp(() async {
@@ -34,6 +97,10 @@ void main() {
       );
 
       await LocalDatabaseService.instance.saveMessages([msg2, msg1]);
+      final database = await LocalDatabaseService.instance.database;
+      final rows = await database.query('messages');
+      expect(rows, hasLength(2));
+      expect(rows.map((row) => row['content']), isNot(contains('Hello offline world')));
 
       final cached = await LocalDatabaseService.instance.getCachedMessages(
         myId: 1,

@@ -2,6 +2,8 @@ import os
 import re
 import time
 from sqlalchemy import create_engine, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
 from sqlalchemy.orm import declarative_base, sessionmaker
 
 
@@ -21,25 +23,34 @@ def strip_channel_binding(url: str) -> str:
     return url.rstrip('?&')
 
 
-DATABASE_URL = normalize_postgres_url(os.getenv("DATABASE_URL") or "")
-DATABASE_URL_DIRECT = normalize_postgres_url(os.getenv("DATABASE_URL_DIRECT") or "")
+def database_urls_from_environment() -> tuple[str, str]:
+    database_url = normalize_postgres_url(os.getenv("DATABASE_URL", ""))
+    direct_url = normalize_postgres_url(os.getenv("DATABASE_URL_DIRECT", ""))
+    production = (
+        os.getenv("ENV", "").strip().lower() == "production"
+        or os.getenv("RENDER", "").strip().lower() == "true"
+    )
 
-# Fail soft if DATABASE_URL is unset, logging a loud warning instead of crashing
-if not DATABASE_URL:
-    if os.getenv("RENDER") or os.getenv("ENV") == "production":
-        print("\n" + "!" * 70)
-        print(" [DATABASE CONFIGURATION NOTICE] DATABASE_URL is not set!")
-        print(" Falling back to local SQLite (sqlite:///./twoofus.db).")
-        print(" WARNING: Local SQLite on Render ephemeral containers will not persist")
-        print(" across redeploys. Link a managed PostgreSQL database via render.yaml")
-        print(" or set DATABASE_URL in your Render dashboard environment variables.")
-        print("!" * 70 + "\n")
-    DATABASE_URL = "sqlite:///./twoofus.db"
-elif (os.getenv("RENDER") or os.getenv("ENV") == "production") and DATABASE_URL.startswith("sqlite"):
-    print("\n" + "!" * 70)
-    print(" [DATABASE CONFIGURATION NOTICE] SQLite is active in production mode.")
-    print(" Data stored locally in SQLite will be ephemeral across restarts.")
-    print("!" * 70 + "\n")
+    if production:
+        for name, url in (
+            ("DATABASE_URL", database_url),
+            ("DATABASE_URL_DIRECT", direct_url),
+        ):
+            if name == "DATABASE_URL_DIRECT" and not url:
+                continue
+            try:
+                is_postgres = make_url(url).get_backend_name() == "postgresql"
+            except (ArgumentError, ValueError):
+                is_postgres = False
+            if not is_postgres:
+                raise RuntimeError(
+                    f"{name} must be a PostgreSQL connection URL in production."
+                )
+
+    return database_url or "sqlite:///./twoofus.db", direct_url
+
+
+DATABASE_URL, DATABASE_URL_DIRECT = database_urls_from_environment()
 
 
 def build_engine(url: str):

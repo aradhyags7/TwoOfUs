@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
 import 'package:cryptography/cryptography.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:twoofus_flutter/services/e2ee_service.dart';
@@ -14,6 +15,8 @@ void main() {
     late Hkdf hkdf;
 
     setUp(() {
+      FlutterSecureStorage.setMockInitialValues({});
+      E2EEService.resetCachesForTesting();
       x25519 = X25519();
       aesGcm = AesGcm.with256bits();
       hkdf = Hkdf(hmac: Hmac.sha256(), outputLength: 32);

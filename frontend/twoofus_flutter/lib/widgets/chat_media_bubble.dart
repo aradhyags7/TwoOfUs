@@ -225,13 +225,17 @@ class _ChatMediaBubbleState extends State<ChatMediaBubble> {
           ),
           child: Stack(
             children: [
-              ClipRRect(
-                borderRadius: BorderRadius.circular(14),
-                child: AuthenticatedImage(
-                  url: thumbUrl,
-                  fallbackUrl: imageUrl,
-                  token: widget.token,
-                  media: widget.media,
+              AspectRatio(
+                aspectRatio: 4 / 3,
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(14),
+                  child: AuthenticatedImage(
+                    url: widget.media.thumbnailPath == null ? imageUrl : thumbUrl,
+                    fallbackUrl: widget.media.thumbnailPath == null ? null : imageUrl,
+                    token: widget.token,
+                    media: widget.media,
+                    resizeToBounds: true,
+                  ),
                 ),
               ),
               if (widget.media.isEncrypted)
@@ -450,6 +454,7 @@ class AuthenticatedImage extends StatefulWidget {
   final String token;
   final BoxFit fit;
   final MediaItem? media;
+  final bool resizeToBounds;
 
   const AuthenticatedImage({
     super.key,
@@ -458,6 +463,7 @@ class AuthenticatedImage extends StatefulWidget {
     required this.token,
     this.fit = BoxFit.cover,
     this.media,
+    this.resizeToBounds = false,
   });
 
   @override
@@ -468,6 +474,7 @@ class _AuthenticatedImageState extends State<AuthenticatedImage> {
   Uint8List? _bytes;
   bool _isLoading = true;
   bool _hasError = false;
+  int _requestId = 0;
 
   @override
   void initState() {
@@ -478,7 +485,13 @@ class _AuthenticatedImageState extends State<AuthenticatedImage> {
   @override
   void didUpdateWidget(covariant AuthenticatedImage oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.url != widget.url || oldWidget.media?.id != widget.media?.id) {
+    if (oldWidget.url != widget.url ||
+        oldWidget.fallbackUrl != widget.fallbackUrl ||
+        oldWidget.media?.id != widget.media?.id ||
+        oldWidget.token != widget.token) {
+      _bytes = null;
+      _isLoading = true;
+      _hasError = false;
       _loadImage();
     }
   }
@@ -495,16 +508,20 @@ class _AuthenticatedImageState extends State<AuthenticatedImage> {
   }
 
   Future<void> _loadImage() async {
+    final requestId = ++_requestId;
+    final image = widget;
     final effectiveToken = widget.token.isNotEmpty ? widget.token : (await Session.getToken() ?? '');
-    var data = await ApiService.fetchAuthenticatedBytes(widget.url, effectiveToken);
-    if (data == null && widget.fallbackUrl != null) {
-      data = await ApiService.fetchAuthenticatedBytes(widget.fallbackUrl!, effectiveToken);
+    var data = await ApiService.fetchAuthenticatedBytes(image.url, effectiveToken);
+    if (!mounted || requestId != _requestId) return;
+    if (data == null && image.fallbackUrl != null) {
+      data = await ApiService.fetchAuthenticatedBytes(image.fallbackUrl!, effectiveToken);
     }
 
-    if (data != null && widget.media != null && widget.media!.isEncrypted) {
-      if (widget.media!.encryptedMediaKey != null && widget.media!.encryptionNonce != null) {
+    if (!mounted || requestId != _requestId) return;
+    final media = image.media;
+    if (data != null && media != null && media.isEncrypted) {
+      if (media.encryptedMediaKey != null && media.encryptionNonce != null) {
         try {
-          final media = widget.media!;
           final myId = await Session.getUserId();
           final cachedPartnerId = await Session.getCachedPartnerId();
           final partnerId = (myId != null && media.senderId == myId)
@@ -540,7 +557,7 @@ class _AuthenticatedImageState extends State<AuthenticatedImage> {
       }
     }
 
-    if (mounted) {
+    if (mounted && requestId == _requestId) {
       setState(() {
         _bytes = data;
         _isLoading = false;
@@ -634,12 +651,20 @@ class _AuthenticatedImageState extends State<AuthenticatedImage> {
       return _buildErrorState(theme);
     }
 
-    return Image.memory(
+    Widget photo({int? decodeWidth}) => Image.memory(
       _bytes!,
       fit: widget.fit,
-      errorBuilder: (context, error, stackTrace) {
-        return _buildErrorState(theme);
-      },
+      cacheWidth: decodeWidth,
+      errorBuilder: (context, error, stackTrace) => _buildErrorState(theme),
     );
+    if (!widget.resizeToBounds) return photo();
+    return LayoutBuilder(builder: (context, constraints) {
+      final width = constraints.maxWidth;
+      return photo(
+        decodeWidth: width.isFinite && width > 0
+            ? (width * MediaQuery.devicePixelRatioOf(context)).ceil()
+            : null,
+      );
+    });
   }
 }

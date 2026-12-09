@@ -1,9 +1,10 @@
 import 'dart:convert';
+import 'package:cryptography/cryptography.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:path/path.dart' as p;
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite/sqflite.dart';
-import '../models/media.dart';
 import '../models/message.dart';
-import '../utils/date_time_utils.dart';
 
 class LocalDatabaseService {
   LocalDatabaseService._();
@@ -11,7 +12,35 @@ class LocalDatabaseService {
 
   static Database? _database;
   static const String _dbName = 'twoofus_local_cache.db';
-  static const int _dbVersion = 1;
+  static const int _dbVersion = 2;
+  static const _storage = FlutterSecureStorage();
+  static const _cacheKey = 'offline_chat_cache_key_v2';
+  static final _cipher = AesGcm.with256bits();
+  Future<SecretKey>? _creatingKey;
+
+  Future<SecretKey> _loadKey() async {
+    final stored = await _storage.read(key: _cacheKey);
+    if (stored != null) return SecretKey(base64Decode(stored));
+    final key = await _cipher.newSecretKey();
+    await _storage.write(key: _cacheKey, value: base64Encode(await key.extractBytes()));
+    return key;
+  }
+
+  Future<SecretKey> _encryptionKey() async {
+    try {
+      return await (_creatingKey ??= _loadKey());
+    } finally {
+      _creatingKey = null;
+    }
+  }
+
+  Future<void> preparePrivateCache() async {
+    final prefs = await SharedPreferences.getInstance();
+    for (final key in prefs.getKeys().where((key) => key.startsWith('cached_msg_body_'))) {
+      await prefs.remove(key);
+    }
+    await database;
+  }
 
   Future<Database> get database async {
     if (_database != null) return _database!;
@@ -23,9 +52,25 @@ class LocalDatabaseService {
     final databasesPath = await getDatabasesPath();
     final path = p.join(databasesPath, _dbName);
 
+    var removedLegacyMessages = false;
     return await openDatabase(
       path,
       version: _dbVersion,
+      onConfigure: (db) async {
+        await db.rawQuery('PRAGMA secure_delete = ON');
+      },
+      onUpgrade: (db, oldVersion, newVersion) async {
+        if (oldVersion < 2) {
+          // Both encrypted and legacy messages were cached as plaintext in v1.
+          await db.delete('messages');
+          removedLegacyMessages = true;
+        }
+      },
+      onOpen: (db) async {
+        if (removedLegacyMessages) {
+          await db.rawQuery('PRAGMA wal_checkpoint(TRUNCATE)');
+        }
+      },
       onCreate: (db, version) async {
         await db.execute('''
           CREATE TABLE messages (
@@ -33,11 +78,7 @@ class LocalDatabaseService {
             sender_id INTEGER NOT NULL,
             receiver_id INTEGER NOT NULL,
             content TEXT NOT NULL,
-            nonce TEXT,
-            is_encrypted INTEGER NOT NULL DEFAULT 0,
-            is_edited INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL,
-            media_json TEXT
+            created_at TEXT NOT NULL
           )
         ''');
 
@@ -66,36 +107,45 @@ class LocalDatabaseService {
     );
   }
 
-  /// Upsert a list of messages into SQLite
-  Future<void> saveMessages(List<Message> messages) async {
-    if (messages.isEmpty) return;
+  /// Encrypt message bodies and attachments before writing them to SQLite.
+  Future<void> saveMessages(List<Message> messages, {
+    (int, int)? replaceConversation,
+  }) async {
+    if (messages.isEmpty && replaceConversation == null) return;
     try {
       final db = await database;
-      final batch = db.batch();
+      final key = messages.isEmpty ? null : await _encryptionKey();
+      final rows = <Map<String, Object?>>[];
 
       for (final m in messages) {
-        final mediaJson = m.mediaAttachments.isNotEmpty
-            ? jsonEncode(m.mediaAttachments.map((e) => e.toJson()).toList())
-            : null;
-
-        batch.insert(
-          'messages',
-          {
-            'id': m.id,
-            'sender_id': m.senderId,
-            'receiver_id': m.receiverId,
-            'content': m.content,
-            'nonce': m.nonce,
-            'is_encrypted': m.isEncrypted ? 1 : 0,
-            'is_edited': m.isEdited ? 1 : 0,
-            'created_at': m.createdAt.toIso8601String(),
-            'media_json': mediaJson,
-          },
-          conflictAlgorithm: ConflictAlgorithm.replace,
+        final sealed = await _cipher.encrypt(
+          utf8.encode(jsonEncode(m.toJson())),
+          secretKey: key!,
+          aad: utf8.encode('${m.id}:${m.senderId}:${m.receiverId}'),
         );
+        rows.add({
+          'id': m.id,
+          'sender_id': m.senderId,
+          'receiver_id': m.receiverId,
+          'content': base64Encode(sealed.concatenation()),
+          'created_at': m.createdAt.toIso8601String(),
+        });
       }
 
-      await batch.commit(noResult: true);
+      await db.transaction((txn) async {
+        if (replaceConversation case (final me, final partner)) {
+          await txn.delete(
+            'messages',
+            where: '(sender_id = ? AND receiver_id = ?) OR (sender_id = ? AND receiver_id = ?)',
+            whereArgs: [me, partner, partner, me],
+          );
+        }
+        final batch = txn.batch();
+        for (final row in rows) {
+          batch.insert('messages', row, conflictAlgorithm: ConflictAlgorithm.replace);
+        }
+        await batch.commit(noResult: true);
+      });
     } catch (_) {}
   }
 
@@ -118,30 +168,24 @@ class LocalDatabaseService {
         ORDER BY created_at ASC
       ''', [myId, partnerId, partnerId, myId]);
 
-      return rows.map((row) {
-        List<MediaItem> mediaList = [];
-        final mediaJson = row['media_json'] as String?;
-        if (mediaJson != null && mediaJson.isNotEmpty) {
-          try {
-            final decoded = jsonDecode(mediaJson) as List<dynamic>;
-            mediaList = decoded
-                .map((m) => MediaItem.fromJson(m as Map<String, dynamic>))
-                .toList();
-          } catch (_) {}
+      if (rows.isEmpty) return [];
+      final key = await _encryptionKey();
+      final messages = <Message>[];
+      for (final row in rows) {
+        try {
+          final box = SecretBox.fromConcatenation(
+            base64Decode(row['content'] as String),
+            nonceLength: _cipher.nonceLength,
+            macLength: _cipher.macAlgorithm.macLength,
+          );
+          final aad = utf8.encode("${row['id']}:${row['sender_id']}:${row['receiver_id']}");
+          final bytes = await _cipher.decrypt(box, secretKey: key, aad: aad);
+          messages.add(Message.fromJson(jsonDecode(utf8.decode(bytes))));
+        } on Exception {
+          // A corrupt row should not hide the rest of the conversation.
         }
-
-        return Message(
-          id: row['id'] as int,
-          senderId: row['sender_id'] as int,
-          receiverId: row['receiver_id'] as int,
-          content: row['content'] as String,
-          nonce: row['nonce'] as String?,
-          isEncrypted: (row['is_encrypted'] as int? ?? 0) == 1,
-          isEdited: (row['is_edited'] as int? ?? 0) == 1,
-          createdAt: DateTimeUtils.parseToLocal(row['created_at'] as String),
-          mediaAttachments: mediaList,
-        );
-      }).toList();
+      }
+      return messages;
     } catch (_) {
       return [];
     }

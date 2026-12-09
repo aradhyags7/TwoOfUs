@@ -53,19 +53,33 @@ class ChatScreen extends StatefulWidget {
   State<ChatScreen> createState() => _ChatScreenState();
 }
 
+class _PendingChatMessage {
+  _PendingChatMessage(this.message);
+
+  final Message message;
+  E2EETextPayload? payload;
+  String? publicKey;
+  bool failed = false;
+}
+
 class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, WidgetsBindingObserver {
+  static const _encryptedMessagePlaceholder = '🔒 Encrypted with previous security key';
 
   // ── Controllers ──────────────────────────────────────────────────────────
   final _msgCtrl     = TextEditingController();
-  final _scrollCtrl  = ScrollController();
+  final _scrollCtrl = ScrollController(keepScrollOffset: false);
+  final _awayFromLatest = ValueNotifier(false);
   final _memoryCtrl  = TextEditingController();
+  Message? _historyAnchor;
+  int _unseenMessages = 0;
+  bool _metricsUpdateScheduled = false;
 
   // ── Search State ──────────────────────────────────────────────────────────
   final _searchCtrl       = TextEditingController();
   final _searchFocusNode  = FocusNode();
   bool _isSearching       = false;
   String _searchQuery     = '';
-  List<int> _matchingIndices = [];
+  List<int> _matchingMessageIds = [];
   int _currentMatchIndex  = 0;
 
   // ── Attachment State ──────────────────────────────────────────────────────
@@ -91,10 +105,21 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
   bool _isPartnerVerified    = false;
   Timer? _presenceTimer;
   Timer? _messagePollingTimer;
-  final Map<int, String> _decryptedCache = {};
+  Future<void>? _messageSync;
+  final _outbox = <int, _PendingChatMessage>{};
+  Future<void>? _keyInitialization;
+  Map<int, String> _syncedCiphertexts = {};
+  List<Message> _syncedMessages = [];
+  List<Message> _callLogMessages = [];
+  String? _messageSnapshot;
+  String? _callSnapshot;
+  bool _chatOffline = false;
+  int _offlinePollTicks = 0;
+  bool _syncingPresence = false;
+  bool _restoringDraft = false;
+  int _messagePollCount = 0;
   DateTime? _lastTypingSentTime;
-  int _lastRawMsgCount = -1;
-  int _lastCallLogCount = -1;
+  String _lastComposerText = '';
 
   // ── Panels ────────────────────────────────────────────────────────────────
   bool _leftOpen  = false;   // memories  (swipe →)
@@ -106,7 +131,6 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
   final Set<int>    _deletedIds  = {};
   final Map<int, String> _reactions = {};
   String? _sendErrorMessage;
-  String? _lastFailedSendText;
 
   // ── Calendar & Shared Timeline State ───────────────────────────────────────
   List<DiaryMemoryItem> _sharedMemories = [];
@@ -123,6 +147,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
 
   // ── Animation ─────────────────────────────────────────────────────────────
   late AnimationController _pulseCtrl;
+  bool get _reduceMotion => MediaQuery.disableAnimationsOf(context);
 
   // ── Palette ───────────────────────────────────────────────────────────────
   AppTheme get _theme   => ThemeController.currentTheme.value;
@@ -141,13 +166,27 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _pulseCtrl = AnimationController(vsync: this, duration: const Duration(milliseconds: 1400))
-      ..repeat(reverse: true);
+    _pulseCtrl = AnimationController(vsync: this, duration: const Duration(milliseconds: 1400));
+    _scrollCtrl.addListener(_updateLatestPosition);
     _msgCtrl.addListener(_onTypingChanged);
     _initialize();
     _startPresencePolling();
     _startMessagePolling();
     CallService.startIncomingCallWatcher(context);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _updatePulse();
+  }
+
+  void _updatePulse() {
+    if (!_reduceMotion && _isRecording) {
+      if (!_pulseCtrl.isAnimating) _pulseCtrl.repeat(reverse: true);
+    } else {
+      _pulseCtrl.stop();
+    }
   }
 
   @override
@@ -160,6 +199,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
     _msgCtrl.removeListener(_onTypingChanged);
     _msgCtrl.dispose();
     _scrollCtrl.dispose();
+    _awayFromLatest.dispose();
     _memoryCtrl.dispose();
     _pulseCtrl.dispose();
     _searchCtrl.dispose();
@@ -170,19 +210,32 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden || state == AppLifecycleState.inactive) {
+      _messagePollingTimer?.cancel();
+      _presenceTimer?.cancel();
+      _pulseCtrl.stop();
       ApiService.sendOfflineStatus(token: _userToken);
       if (_lastTypingSentTime != null) {
         _lastTypingSentTime = null;
         ApiService.sendTypingStatus(partnerId: widget.partnerId, isTyping: false, token: _userToken);
       }
     } else if (state == AppLifecycleState.resumed) {
-      _syncPresence();
+      _startPresencePolling();
+      _startMessagePolling();
+      _updatePulse();
+      if (!_loading) unawaited(_syncMessagesLive(refreshCalls: true));
     }
   }
 
   void _onTypingChanged() {
-    final text = _msgCtrl.text.trim();
-    final hasText = text.isNotEmpty;
+    final draft = _msgCtrl.text;
+    if (_lastComposerText == draft) return;
+    _lastComposerText = draft;
+    if (_restoringDraft) return;
+    final myId = _myId;
+    if (_editingMsg == null && myId != null) {
+      Session.setChatDraft(myId, widget.partnerId, draft);
+    }
+    final hasText = draft.trim().isNotEmpty;
     if (hasText != _hasInputText) {
       setState(() => _hasInputText = hasText);
     }
@@ -203,9 +256,10 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
   // ── Real-Time Message Polling ─────────────────────────────────────────────
   void _startMessagePolling() {
     _messagePollingTimer?.cancel();
-    _messagePollingTimer = Timer.periodic(const Duration(milliseconds: 1000), (_) async {
-      if (!mounted || _myId == null) return;
-      await _syncMessagesLive();
+    _messagePollingTimer = Timer.periodic(const Duration(seconds: 3), (_) {
+      if (!mounted || _loading || _messageSync != null) return;
+      if (_chatOffline && ++_offlinePollTicks % 5 != 0) return;
+      unawaited(_syncMessagesLive());
     });
   }
 
@@ -216,7 +270,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
   void _startPresencePolling() {
     _presenceTimer?.cancel();
     _syncPresence();
-    _presenceTimer = Timer.periodic(const Duration(milliseconds: 1200), (_) {
+    _presenceTimer = Timer.periodic(const Duration(seconds: 3), (_) {
       _syncPresence();
     });
   }
@@ -240,12 +294,14 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
   }
 
   Future<void> _syncPresence() async {
+    if (_syncingPresence || _userToken.isEmpty) return;
+    _syncingPresence = true;
     try {
       ApiService.sendHeartbeat(token: _userToken);
 
       // Periodically check if partner has unpaired/disconnected
       _presenceCheckCount++;
-      if (_presenceCheckCount % 2 == 0 && _myId != null) {
+      if (_presenceCheckCount % 3 == 0 && _myId != null) {
         final pairStatus = await ApiService.getPairStatus(_myId!, token: _userToken);
         if (pairStatus != null && pairStatus['connected'] == false && mounted) {
           await _handlePartnerDisconnected();
@@ -264,7 +320,11 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
           });
         }
       }
-    } catch (_) {}
+    } catch (_) {
+      // Presence is refreshed on the next poll.
+    } finally {
+      _syncingPresence = false;
+    }
   }
 
   // ── Init ──────────────────────────────────────────────────────────────────
@@ -272,25 +332,33 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
     _myId = await Session.getUserId();
     final prefs = await SharedPreferences.getInstance();
     final token = await Session.getToken();
+    if (!mounted) return;
+    if (_myId case final myId?) {
+      _restoringDraft = true;
+      if (_msgCtrl.text.isEmpty) {
+        _msgCtrl.text = Session.getChatDraft(myId, widget.partnerId);
+      }
+      _restoringDraft = false;
+      _hasInputText = _msgCtrl.text.trim().isNotEmpty;
+      _keyInitialization = E2EEService.initialize(userId: myId);
+    }
     if (mounted) {
       setState(() {
         _myUsername = prefs.getString('username') ?? 'You';
-        _userToken = token ?? prefs.getString('token') ?? '';
+        _userToken = token ?? '';
       });
     }
     _loadMyProfile();
     _loadPartnerProfile();
     try {
-      await E2EEService.initialize();
-      _partnerPubKey = await E2EEService.getPartnerPublicKey(widget.partnerId, token: _userToken);
-      final verified = await E2EEService.isPartnerVerified(widget.partnerId);
-      if (mounted) setState(() => _isPartnerVerified = verified);
-      await _loadMessages();
+      if (_myId != null) {
+        await _loadMessages();
+        unawaited(_syncPresence());
+      }
     } catch (e) {
       if (kDebugMode) print("LOAD MESSAGES ERROR: $e");
     } finally {
       if (mounted) setState(() => _loading = false);
-      _scrollToBottom();
     }
   }
 
@@ -369,249 +437,200 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
   }
 
   Future<void> _loadMessages() async {
-    if (_myId == null) return;
-    try {
-      // 1. FAST PATH: Instant offline load from local SQLite database (0ms)
-      final localMsgs = await LocalDatabaseService.instance.getCachedMessages(
-        myId: _myId!,
+    final myId = _myId;
+    if (myId == null || !mounted) return;
+    if (_loading) {
+      final cache = LocalDatabaseService.instance;
+      final localMessages = await cache.getCachedMessages(
+        myId: myId,
         partnerId: widget.partnerId,
       );
-      final localCallLogsRaw = await LocalDatabaseService.instance.getCachedCallLogs(
-        myId: _myId!,
+      final localCalls = await cache.getCachedCallLogs(
+        myId: myId,
         partnerId: widget.partnerId,
       );
-      final localCallLogs = _synthesizeCallLogMessages(localCallLogsRaw);
-      final initialCombined = [...localMsgs, ...localCallLogs]
+      if (!mounted) return;
+      _syncedMessages = localMessages;
+      _callLogMessages = _synthesizeCallLogMessages(localCalls);
+      final cached = [...localMessages, ..._callLogMessages]
         ..sort((a, b) => a.createdAt.compareTo(b.createdAt));
-      if (initialCombined.isNotEmpty && mounted && _messages.isEmpty) {
-        setState(() => _messages = initialCombined);
+      if (cached.isNotEmpty) {
+        setState(() {
+          _messages = cached;
+          _historyAnchor ??= cached.last;
+          _loading = false;
+        });
       }
-
-      final prefs = await SharedPreferences.getInstance();
-      final result = await ApiService.getMessages(_myId!, widget.partnerId);
-      final rawMessages = result.map<Message>((e) => Message.fromJson(e)).toList();
-
-      List<Message> decryptedMessages = [];
-      for (var m in rawMessages) {
-        if (m.isEncrypted && m.nonce != null && m.nonce!.isNotEmpty) {
-          final cachedMsg = prefs.getString('cached_msg_body_${m.id}');
-          if (cachedMsg != null && cachedMsg.isNotEmpty && !cachedMsg.startsWith("🔒")) {
-            _decryptedCache[m.id] = cachedMsg;
-            decryptedMessages.add(Message(
-              id: m.id,
-              senderId: m.senderId,
-              receiverId: m.receiverId,
-              content: cachedMsg,
-              nonce: m.nonce,
-              isEncrypted: true,
-              isEdited: m.isEdited,
-              createdAt: m.createdAt,
-              mediaAttachments: m.mediaAttachments,
-            ));
-          } else if (_decryptedCache.containsKey(m.id) && !_decryptedCache[m.id]!.startsWith("🔒") && !m.isEdited) {
-            decryptedMessages.add(Message(
-              id: m.id,
-              senderId: m.senderId,
-              receiverId: m.receiverId,
-              content: _decryptedCache[m.id]!,
-              nonce: m.nonce,
-              isEncrypted: true,
-              isEdited: m.isEdited,
-              createdAt: m.createdAt,
-              mediaAttachments: m.mediaAttachments,
-            ));
-          } else {
-            if (_partnerPubKey == null || _partnerPubKey!.isEmpty) {
-              _partnerPubKey = await E2EEService.getPartnerPublicKey(widget.partnerId, token: _userToken);
-            }
-            if (_partnerPubKey != null && _partnerPubKey!.isNotEmpty) {
-              final decryptedContent = await E2EEService.decryptText(
-                ciphertextBase64: m.content,
-                nonceBase64: m.nonce!,
-                remotePublicKeyBase64: _partnerPubKey!,
-              );
-              _decryptedCache[m.id] = decryptedContent;
-              if (!decryptedContent.startsWith("🔒")) {
-                await prefs.setString('cached_msg_body_${m.id}', decryptedContent);
-              }
-              decryptedMessages.add(Message(
-                id: m.id,
-                senderId: m.senderId,
-                receiverId: m.receiverId,
-                content: decryptedContent,
-                nonce: m.nonce,
-                isEncrypted: true,
-                isEdited: m.isEdited,
-                createdAt: m.createdAt,
-                mediaAttachments: m.mediaAttachments,
-              ));
-            } else {
-              decryptedMessages.add(Message(
-                id: m.id,
-                senderId: m.senderId,
-                receiverId: m.receiverId,
-                content: "🔒 Encrypted with previous security key",
-                nonce: m.nonce,
-                isEncrypted: true,
-                isEdited: m.isEdited,
-                createdAt: m.createdAt,
-                mediaAttachments: m.mediaAttachments,
-              ));
-            }
-          }
-        } else {
-          decryptedMessages.add(m);
-        }
-      }
-
-      final callHistoryRaw = await ApiService.getCallHistory(widget.partnerId, token: _userToken);
-      final callLogs = _synthesizeCallLogMessages(callHistoryRaw);
-      decryptedMessages.addAll(callLogs);
-      decryptedMessages.sort((a, b) => a.createdAt.compareTo(b.createdAt));
-      _lastRawMsgCount = rawMessages.length;
-      _lastCallLogCount = callHistoryRaw.length;
-
-      // 2. PERSISTENCE PATH: Save newly decrypted messages & call logs to SQLite
-      final realDecrypted = decryptedMessages.where((m) => m.id > 0).toList();
-      await LocalDatabaseService.instance.saveMessages(realDecrypted);
-      if (callHistoryRaw.isNotEmpty) {
-        await LocalDatabaseService.instance.saveCallLogs(callHistoryRaw);
-      }
-
-      if (mounted) {
-        setState(() => _messages = decryptedMessages);
-      }
-    } catch (_) {}
+    }
+    await _syncMessagesLive(refreshCalls: true);
   }
 
-  Future<void> _syncMessagesLive() async {
-    if (_myId == null) return;
+  Future<void> _syncMessagesLive({bool refreshCalls = false}) async {
+    final myId = _myId;
+    if (myId == null || !mounted) return;
+    if (_messageSync case final running?) {
+      await running;
+      if (!refreshCalls || !mounted) return;
+      // An explicit refresh may follow a send or edit during a poll.
+      return _syncMessagesLive(refreshCalls: true);
+    }
+    final sync = _refreshMessages(myId, refreshCalls: refreshCalls);
+    _messageSync = sync;
     try {
-      final result = await ApiService.getMessages(_myId!, widget.partnerId);
-      final rawMessages = result.map<Message>((e) => Message.fromJson(e)).toList();
-      final callHistoryRaw = await ApiService.getCallHistory(widget.partnerId, token: _userToken);
+      await sync;
+    } finally {
+      _messageSync = null;
+    }
+  }
 
-      // Check for changes (length of messages, call history count, or edited flag)
-      bool hasChanges = (rawMessages.length != _lastRawMsgCount) || (callHistoryRaw.length != _lastCallLogCount);
-      if (!hasChanges && rawMessages.isNotEmpty) {
-        for (int i = 0; i < rawMessages.length; i++) {
-          final m = rawMessages[i];
-          if (m.isEdited) {
-            hasChanges = true;
-            break;
-          }
+  Future<void> _refreshMessages(int myId, {required bool refreshCalls}) async {
+    try {
+      final refreshDetails = refreshCalls || ++_messagePollCount % 5 == 0;
+      final calls = refreshDetails
+          ? ApiService.getCallHistory(widget.partnerId, token: _userToken)
+          : Future<List<dynamic>?>.value(null);
+      final result = await ApiService.getMessages(myId, widget.partnerId, token: _userToken);
+      if (!mounted) return;
+      if (result == null) {
+        if (!_chatOffline || _loading) {
+          setState(() {
+            _chatOffline = true;
+            _loading = false;
+          });
         }
+        return;
       }
 
-      if (!hasChanges) return;
+      final snapshot = jsonEncode(result);
+      final callHistory = await calls;
+      if (!mounted) return;
+      final callSnapshot = callHistory == null ? null : jsonEncode(callHistory);
+      final previousPartnerKey = _partnerPubKey;
+      if (refreshDetails || previousPartnerKey == null) {
+        _partnerPubKey = await E2EEService.getPartnerPublicKey(
+          widget.partnerId,
+          token: _userToken,
+          forceRefresh: true,
+        ) ?? previousPartnerKey;
+      }
+      final messagesChanged = snapshot != _messageSnapshot ||
+          previousPartnerKey != _partnerPubKey;
+      final callsChanged = callSnapshot != null && callSnapshot != _callSnapshot;
+      if (!messagesChanged && !callsChanged && !_chatOffline && !_loading && _outbox.isEmpty) {
+        return;
+      }
+      final rawMessages = (messagesChanged || _outbox.isNotEmpty)
+          ? result.map((row) => Message.fromJson(row)).toList()
+          : const <Message>[];
+      if (callsChanged) {
+        _callLogMessages = _synthesizeCallLogMessages(callHistory!);
+      }
 
-      final prefs = await SharedPreferences.getInstance();
-      List<Message> decryptedMessages = [];
-      for (var m in rawMessages) {
-        if (m.isEncrypted && m.nonce != null && m.nonce!.isNotEmpty) {
-          final cachedMsg = prefs.getString('cached_msg_body_${m.id}');
-          if (cachedMsg != null && cachedMsg.isNotEmpty && !cachedMsg.startsWith("🔒")) {
-            _decryptedCache[m.id] = cachedMsg;
-            decryptedMessages.add(Message(
-              id: m.id,
-              senderId: m.senderId,
-              receiverId: m.receiverId,
-              content: cachedMsg,
-              nonce: m.nonce,
-              isEncrypted: true,
-              isEdited: m.isEdited,
-              createdAt: m.createdAt,
-              mediaAttachments: m.mediaAttachments,
-            ));
-          } else if (_decryptedCache.containsKey(m.id) && !_decryptedCache[m.id]!.startsWith("🔒") && !m.isEdited) {
-            decryptedMessages.add(Message(
-              id: m.id,
-              senderId: m.senderId,
-              receiverId: m.receiverId,
-              content: _decryptedCache[m.id]!,
-              nonce: m.nonce,
-              isEncrypted: true,
-              isEdited: m.isEdited,
-              createdAt: m.createdAt,
-              mediaAttachments: m.mediaAttachments,
-            ));
-          } else {
-            if (_partnerPubKey == null || _partnerPubKey!.isEmpty) {
-              _partnerPubKey = await E2EEService.getPartnerPublicKey(widget.partnerId, token: _userToken);
-            }
-            if (_partnerPubKey != null && _partnerPubKey!.isNotEmpty) {
-              final decryptedContent = await E2EEService.decryptText(
-                ciphertextBase64: m.content,
-                nonceBase64: m.nonce!,
-                remotePublicKeyBase64: _partnerPubKey!,
-              );
-              _decryptedCache[m.id] = decryptedContent;
-              if (!decryptedContent.startsWith("🔒")) {
-                await prefs.setString('cached_msg_body_${m.id}', decryptedContent);
-              }
-              decryptedMessages.add(Message(
-                id: m.id,
-                senderId: m.senderId,
-                receiverId: m.receiverId,
-                content: decryptedContent,
-                nonce: m.nonce,
-                isEncrypted: true,
-                isEdited: m.isEdited,
-                createdAt: m.createdAt,
-                mediaAttachments: m.mediaAttachments,
-              ));
-            } else {
-              decryptedMessages.add(Message(
-                id: m.id,
-                senderId: m.senderId,
-                receiverId: m.receiverId,
-                content: "🔒 Encrypted with previous security key",
-                nonce: m.nonce,
-                isEncrypted: true,
-                isEdited: m.isEdited,
-                createdAt: m.createdAt,
-                mediaAttachments: m.mediaAttachments,
-              ));
-            }
-          }
-        } else {
-          decryptedMessages.add(m);
+      if (messagesChanged) {
+        if (rawMessages.any((message) => message.isEncrypted)) {
+          await _keyInitialization;
         }
+        final verified = await E2EEService.isPartnerVerified(widget.partnerId);
+        final previous = {for (final message in _syncedMessages) message.id: message};
+        final updated = <Message>[];
+        for (final message in rawMessages) {
+          if (!message.isEncrypted || message.content.isEmpty) {
+            updated.add(message);
+            continue;
+          }
+          final old = previous[message.id];
+          final partnerKey = _partnerPubKey;
+          final canReuse = old != null && old.nonce != null &&
+              old.nonce == message.nonce &&
+              _syncedCiphertexts[message.id] == message.content &&
+              old.content != _encryptedMessagePlaceholder;
+          final content = canReuse
+              ? old.content
+              : (partnerKey == null || message.nonce == null
+                    ? _encryptedMessagePlaceholder
+                    : await E2EEService.decryptText(
+                        ciphertextBase64: message.content,
+                        nonceBase64: message.nonce!,
+                        remotePublicKeyBase64: partnerKey,
+                      ));
+          updated.add(Message(
+            id: message.id,
+            senderId: message.senderId,
+            receiverId: message.receiverId,
+            content: content,
+            nonce: message.nonce,
+            isEncrypted: true,
+            isEdited: message.isEdited,
+            createdAt: message.createdAt,
+            mediaAttachments: message.mediaAttachments,
+          ));
+        }
+        if (!mounted) return;
+        _isPartnerVerified = verified && !E2EEService.hasKeyChangedRecently(widget.partnerId);
+        _syncedMessages = updated;
+        _syncedCiphertexts = {
+          for (final message in rawMessages)
+            if (message.isEncrypted) message.id: message.content,
+        };
       }
 
-      final callLogs = _synthesizeCallLogMessages(callHistoryRaw);
-      decryptedMessages.addAll(callLogs);
-      decryptedMessages.sort((a, b) => a.createdAt.compareTo(b.createdAt));
-      _lastRawMsgCount = rawMessages.length;
-      _lastCallLogCount = callHistoryRaw.length;
-
-      // Persist live synced messages & call logs to SQLite
-      final realDecrypted = decryptedMessages.where((m) => m.id > 0).toList();
-      await LocalDatabaseService.instance.saveMessages(realDecrypted);
-      if (callHistoryRaw.isNotEmpty) {
-        await LocalDatabaseService.instance.saveCallLogs(callHistoryRaw);
-      }
-
-      if (mounted) {
+      if (messagesChanged || callsChanged || _chatOffline || _loading || _outbox.isNotEmpty) {
+        final combined = [..._syncedMessages, ..._callLogMessages]
+          ..sort((a, b) => a.createdAt.compareTo(b.createdAt));
         final wasAtBottom = !_scrollCtrl.hasClients ||
-            (_scrollCtrl.position.maxScrollExtent - _scrollCtrl.position.pixels < 120);
-        final bool isNewIncoming = decryptedMessages.length > _messages.length &&
-            decryptedMessages.isNotEmpty &&
-            decryptedMessages.last.senderId != _myId;
-
+            (_scrollCtrl.position.extentBefore < 24 &&
+                !_scrollCtrl.position.isScrollingNotifier.value);
+        final previousIds = {for (final message in _messages) message.id};
+        final lastMessageTime = _messages.lastOrNull?.createdAt;
+        final newIncoming = _messageSnapshot == null && lastMessageTime == null
+            ? 0
+            : combined.where((message) =>
+                message.id > 0 &&
+                message.senderId != myId &&
+                !previousIds.contains(message.id) &&
+                (lastMessageTime == null || !message.createdAt.isBefore(lastMessageTime))).length;
+        final delivered = {
+          for (final message in rawMessages)
+            if (message.senderId == myId && message.nonce != null) message.nonce!,
+        };
         setState(() {
-          _messages = decryptedMessages;
+          _messages = combined;
+          _historyAnchor ??= combined.lastOrNull;
+          if (!wasAtBottom || _isSearching) _unseenMessages += newIncoming;
+          _refreshSearchMatches();
+          _outbox.removeWhere((_, pending) =>
+              pending.payload != null && delivered.contains(pending.payload!.nonce));
+          _chatOffline = false;
+          _offlinePollTicks = 0;
+          _loading = false;
         });
-
-        if (isNewIncoming) {
-          HapticFeedback.lightImpact();
-        }
-
-        if (wasAtBottom) {
-          _scrollToBottom();
+        if (wasAtBottom && !_isSearching) {
+          if (newIncoming > 0) HapticFeedback.lightImpact();
+          _scrollToBottom(animate: false, follow: true);
         }
       }
-    } catch (_) {}
+
+      if (messagesChanged) {
+        _messageSnapshot = snapshot;
+        final cached = _syncedMessages.where((message) =>
+            !_deletedIds.contains(message.id) &&
+            message.content != _encryptedMessagePlaceholder).toList();
+        await LocalDatabaseService.instance.saveMessages(
+          cached,
+          replaceConversation: _syncedMessages.any((message) =>
+                  message.content == _encryptedMessagePlaceholder)
+              ? null
+              : (myId, widget.partnerId),
+        );
+      }
+      if (callsChanged && mounted) {
+        _callSnapshot = callSnapshot;
+        await LocalDatabaseService.instance.saveCallLogs(callHistory!);
+      }
+    } catch (error) {
+      if (kDebugMode) debugPrint('Could not refresh chat: $error');
+      if (mounted) setState(() => _loading = false);
+    }
   }
 
   // ── Attachment Helpers ───────────────────────────────────────────────────
@@ -967,6 +986,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
       setState(() {
         _isRecording = true;
       });
+      _updatePulse();
     } catch (e) {
       if (kDebugMode) print('[VoiceNote] error starting recording: $e');
       if (mounted) {
@@ -995,6 +1015,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
         _recordDuration = 0;
         _recordFilePath = null;
       });
+      _updatePulse();
     }
   }
 
@@ -1010,11 +1031,13 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
 
     final finalPath = recordedPath ?? _recordFilePath;
 
+    if (!mounted) return;
     setState(() {
       _isRecording = false;
       _recordDuration = 0;
       _recordFilePath = null;
     });
+    _updatePulse();
 
     if (durationSeconds < 1 || finalPath == null) {
       if (finalPath != null) {
@@ -1111,136 +1134,200 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
 
   // ── Messaging ─────────────────────────────────────────────────────────────
   Future<void> _sendMessage() async {
-    String text = _msgCtrl.text.trim();
-    if (text.isEmpty && _selectedImage == null && _selectedFileName == null) return;
-    if (_myId == null) return;
-    setState(() => _isSending = true);
-
+    final myId = _myId;
+    if (myId == null || _isSending) return;
+    final draft = _msgCtrl.text;
+    var text = draft.trim();
     if (_selectedImage != null) {
       final label = _selectedFileName ?? 'photo.jpg';
-      text = text.isNotEmpty ? "📷 [Photo] $label\n$text" : "📷 [Photo] $label";
+      text = text.isEmpty ? '📷 [Photo] $label' : '📷 [Photo] $label\n$text';
     } else if (_selectedFileName != null) {
-      text = text.isNotEmpty ? "📁 [File] $_selectedFileName\n$text" : "📁 [File] $_selectedFileName";
+      final label = '📁 [File] $_selectedFileName';
+      text = text.isEmpty ? label : '$label\n$text';
+    }
+    if (text.isEmpty) return;
+    final editing = _editingMsg;
+    if (editing != null) {
+      await _sendEdit(editing, text, draft);
+      return;
     }
 
-    final trimmed = text.trim();
-    if (trimmed.isEmpty && _selectedImage == null && _selectedFileName == null) return;
+    final pending = _PendingChatMessage(Message(
+      id: -DateTime.now().microsecondsSinceEpoch,
+      senderId: myId,
+      receiverId: widget.partnerId,
+      content: text,
+      isEncrypted: true,
+      createdAt: DateTime.now(),
+    ));
+    _msgCtrl.clear();
+    _removeSelectedMedia();
+    HapticFeedback.lightImpact();
+    setState(() {
+      _outbox[pending.message.id] = pending;
+      _historyAnchor ??= pending.message;
+      _replyingTo = null;
+      _sendErrorMessage = null;
+    });
+    _scrollToBottom();
+    await _deliverMessage(pending);
+  }
+
+  Future<void> _sendEdit(Message message, String text, String draft) async {
     setState(() {
       _isSending = true;
       _sendErrorMessage = null;
     });
-
-    // FAIL CLOSED: Ensure partner public key is available before sending any user text
-    if (_partnerPubKey == null || _partnerPubKey!.isEmpty) {
-      _partnerPubKey = await E2EEService.getPartnerPublicKey(widget.partnerId, token: _userToken);
-    }
-    if (_partnerPubKey == null || _partnerPubKey!.isEmpty) {
-      setState(() {
-        _isSending = false;
-        _sendErrorMessage = "Cannot send: Partner security key unavailable.";
-        _lastFailedSendText = trimmed;
-      });
-      return; // FAIL CLOSED: Send nothing!
-    }
-
-    if (_editingMsg != null) {
-      final payload = await E2EEService.encryptText(trimmed, _partnerPubKey!);
-      if (payload == null) {
-        setState(() {
-          _isSending = false;
-          _sendErrorMessage = "Cannot edit: Encryption failed.";
-          _lastFailedSendText = trimmed;
-        });
-        return; // FAIL CLOSED: Send nothing!
-      }
-
-      final success = await ApiService.editMessage(
-        _editingMsg!.id,
+    try {
+      final payload = await _encryptForPartner(text);
+      if (!mounted) return;
+      final success = payload != null && await ApiService.editMessage(
+        message.id,
         payload.ciphertext,
         nonce: payload.nonce,
         isEncrypted: true,
+        token: _userToken,
       );
+      if (!mounted) return;
       if (success) {
         _toast("Message updated");
-        _msgCtrl.clear();
+        final restoreDraft = _msgCtrl.text == draft;
         _removeSelectedMedia();
         setState(() {
           _editingMsg = null;
           _replyingTo = null;
-          _sendErrorMessage = null;
         });
+        if (restoreDraft) _restoreComposerDraft();
         await _loadMessages();
       } else {
-        setState(() {
-          _sendErrorMessage = "Failed to update message on server.";
-          _lastFailedSendText = trimmed;
-        });
+        setState(() => _sendErrorMessage = 'Could not update the message. Try again.');
       }
-      setState(() => _isSending = false);
-      return;
-    } else {
-      final payload = await E2EEService.encryptText(trimmed, _partnerPubKey!);
-      if (payload == null) {
-        setState(() {
-          _isSending = false;
-          _sendErrorMessage = "Cannot send: Encryption failed.";
-          _lastFailedSendText = trimmed;
-        });
-        return; // FAIL CLOSED: Send nothing!
+    } finally {
+      if (mounted) setState(() => _isSending = false);
+    }
+  }
+
+  Future<E2EETextPayload?> _encryptForPartner(String text) async {
+    await _keyInitialization;
+    _partnerPubKey ??= await E2EEService.getPartnerPublicKey(widget.partnerId, token: _userToken);
+    final key = _partnerPubKey;
+    if (key == null || key.isEmpty) return null;
+    return E2EEService.encryptText(text, key);
+  }
+
+  void _restoreComposerDraft() {
+    final myId = _myId;
+    _msgCtrl.text = myId == null ? '' : Session.getChatDraft(myId, widget.partnerId);
+  }
+
+  Future<void> _deliverMessage(_PendingChatMessage pending) async {
+    if (_isSending) return;
+    setState(() {
+      _isSending = true;
+      pending.failed = false;
+    });
+    try {
+      final message = pending.message;
+      if (pending.payload != null) {
+        // Check for a send that reached the server before the connection dropped.
+        await _syncMessagesLive(refreshCalls: true);
+        if (!mounted || !_outbox.containsKey(message.id) || _chatOffline) return;
+        if (pending.publicKey != _partnerPubKey) pending.payload = null;
       }
+      final payload = pending.payload ??= await _encryptForPartner(message.content);
+      pending.publicKey = _partnerPubKey;
+      if (!mounted || payload == null) return;
 
-      final tempId = -DateTime.now().millisecondsSinceEpoch;
-      final optimisticMsg = Message(
-        id: tempId,
-        senderId: _myId!,
-        receiverId: widget.partnerId,
-        content: trimmed,
-        isEncrypted: true,
-        createdAt: DateTime.now(),
-      );
-      _decryptedCache[tempId] = trimmed;
-
-      _msgCtrl.clear();
-      _removeSelectedMedia();
-      HapticFeedback.lightImpact();
-
-      _lastTypingSentTime = null;
-      ApiService.sendTypingStatus(partnerId: widget.partnerId, isTyping: false, token: _userToken);
-
-      setState(() {
-        _messages.add(optimisticMsg);
-        _replyingTo = null;
-      });
-      _scrollToBottom();
-
-      final ok = await ApiService.sendMessage(
-        _myId!,
-        widget.partnerId,
+      final id = await ApiService.sendMessageWithId(
+        message.senderId,
+        message.receiverId,
         payload.ciphertext,
         nonce: payload.nonce,
         isEncrypted: true,
+        token: _userToken,
       );
-      if (ok) {
-        await _syncMessagesLive();
-      } else {
+      if (!mounted || id == null) return;
+      setState(() {
+        _outbox.remove(message.id);
+        if (!_messages.any((item) => item.id == id)) {
+          _messages.add(Message(
+            id: id,
+            senderId: message.senderId,
+            receiverId: message.receiverId,
+            content: message.content,
+            nonce: payload.nonce,
+            isEncrypted: true,
+            createdAt: message.createdAt,
+          ));
+        }
+      });
+      await _syncMessagesLive(refreshCalls: true);
+    } finally {
+      if (mounted) {
         setState(() {
-          _sendErrorMessage = "Message delivery failed. Tap to retry.";
-          _lastFailedSendText = trimmed;
+          _isSending = false;
+          pending.failed = _outbox.containsKey(pending.message.id);
         });
       }
     }
-    if (mounted) setState(() => _isSending = false);
   }
 
-  void _scrollToBottom() {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_scrollCtrl.hasClients) {
-        _scrollCtrl.animateTo(
-          _scrollCtrl.position.maxScrollExtent,
-          duration: const Duration(milliseconds: 320),
-          curve: Curves.easeOut,
-        );
+  void _updateLatestPosition() {
+    if (!_scrollCtrl.hasClients || !_scrollCtrl.position.hasContentDimensions) return;
+    final away = _scrollCtrl.position.extentBefore > 56;
+    if (_awayFromLatest.value != away) {
+      _awayFromLatest.value = away;
+      if (!away && !_isSearching && _unseenMessages != 0) {
+        setState(() => _unseenMessages = 0);
       }
+    }
+  }
+
+  void _scheduleLatestPositionUpdate() {
+    if (_metricsUpdateScheduled) return;
+    _metricsUpdateScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _metricsUpdateScheduled = false;
+      if (mounted) _updateLatestPosition();
+    });
+  }
+
+  void _scrollToBottom({bool animate = true, bool follow = false}) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scrollCtrl.hasClients || _isSearching) return;
+      final position = _scrollCtrl.position;
+      if (position.extentBefore < 1) return;
+      if (follow && position.isScrollingNotifier.value) return;
+      if (position.extentBefore > position.viewportDimension * 2) {
+        final newest = _visibleMessages.lastOrNull;
+        if (newest != null) _setHistoryAnchor(newest);
+        return;
+      }
+      if (!animate || _reduceMotion) {
+        position.jumpTo(position.minScrollExtent);
+      } else {
+        unawaited(position.animateTo(
+          position.minScrollExtent,
+          duration: const Duration(milliseconds: 240),
+          curve: Curves.easeOutCubic,
+        ));
+      }
+    });
+  }
+
+  void _jumpToLatest() {
+    final newest = _visibleMessages.lastOrNull;
+    if (newest == null) return;
+    setState(() => _unseenMessages = 0);
+    _scrollToBottom();
+  }
+
+  void _setHistoryAnchor(Message message) {
+    if (_historyAnchor?.id != message.id) {
+      setState(() => _historyAnchor = message);
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _scrollCtrl.hasClients) _scrollCtrl.jumpTo(0);
     });
   }
 
@@ -1253,6 +1340,20 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
   }
   void _openRight()   => setState(() { _rightOpen = true; _leftOpen = false;  });
   void _closeAll()    => setState(() { _leftOpen = false; _rightOpen = false; });
+
+  void _openGallery() {
+    _closeAll();
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => MediaGalleryScreen(
+          partnerId: widget.partnerId,
+          partnerName: widget.partnerName,
+          token: _userToken,
+        ),
+      ),
+    );
+  }
 
   // ── Message options ───────────────────────────────────────────────────────
   void _showMsgOptions(Message msg) {
@@ -1310,8 +1411,8 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
                 children: [
                   _buildAppBar(),
                   _buildKeyChangedBanner(activeTheme),
-                  Expanded(child: _buildMsgList()),
-                  _buildFloatingTypingIndicator(),
+                  if (_chatOffline) _buildConnectionBanner(),
+                  Expanded(child: _buildChatHistory()),
                   AnimatedSwitcher(
                     duration: const Duration(milliseconds: 200),
                     child: (_replyingTo != null || _editingMsg != null)
@@ -1337,7 +1438,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
               left: _leftOpen ? 0 : -pw,
               top: 0, bottom: 0,
               width: pw,
-              child: _buildMemoryPanel(),
+              child: _leftOpen ? _buildMemoryPanel() : const SizedBox.shrink(),
             ),
 
             // ── Right panel — Settings (swipe left) ───────────────────────
@@ -1390,18 +1491,20 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
     setState(() {
       _isSearching = true;
       _searchQuery = '';
-      _matchingIndices.clear();
+      _matchingMessageIds.clear();
       _currentMatchIndex = 0;
     });
     _searchCtrl.clear();
-    _searchFocusNode.requestFocus();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _isSearching) _searchFocusNode.requestFocus();
+    });
   }
 
   void _closeSearch() {
     setState(() {
       _isSearching = false;
       _searchQuery = '';
-      _matchingIndices.clear();
+      _matchingMessageIds.clear();
       _currentMatchIndex = 0;
     });
     _searchCtrl.clear();
@@ -1409,54 +1512,48 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
   }
 
   void _onSearchQueryChanged(String text) {
-    final query = text.trim().toLowerCase();
-    final visible = _messages.where((m) => !_deletedIds.contains(m.id)).toList();
-    List<int> matches = [];
-
-    if (query.isNotEmpty) {
-      for (int i = 0; i < visible.length; i++) {
-        if (visible[i].content.toLowerCase().contains(query)) {
-          matches.add(i);
-        }
-      }
-    }
-
     setState(() {
-      _searchQuery = query;
-      _matchingIndices = matches;
+      _searchQuery = text.trim().toLowerCase();
+      _matchingMessageIds.clear();
       _currentMatchIndex = 0;
+      _refreshSearchMatches();
     });
+    _scrollToMatch();
+  }
 
-    if (matches.isNotEmpty) {
-      _scrollToMatch(matches[0]);
-    }
+  void _refreshSearchMatches() {
+    if (_searchQuery.isEmpty) return;
+    final selected = _matchingMessageIds.elementAtOrNull(_currentMatchIndex);
+    _matchingMessageIds = _messages.where((message) =>
+        message.id > 0 && !_deletedIds.contains(message.id) &&
+        message.content.toLowerCase().contains(_searchQuery))
+        .map((message) => message.id).toList();
+    final index = _matchingMessageIds.indexOf(selected ?? 0);
+    _currentMatchIndex = index < 0 ? 0 : index;
   }
 
   void _nextMatch() {
-    if (_matchingIndices.isEmpty) return;
+    if (_matchingMessageIds.isEmpty) return;
     setState(() {
-      _currentMatchIndex = (_currentMatchIndex + 1) % _matchingIndices.length;
+      _currentMatchIndex = (_currentMatchIndex + 1) % _matchingMessageIds.length;
     });
-    _scrollToMatch(_matchingIndices[_currentMatchIndex]);
+    _scrollToMatch();
   }
 
   void _prevMatch() {
-    if (_matchingIndices.isEmpty) return;
+    if (_matchingMessageIds.isEmpty) return;
     setState(() {
       _currentMatchIndex =
-          (_currentMatchIndex - 1 + _matchingIndices.length) % _matchingIndices.length;
+          (_currentMatchIndex - 1 + _matchingMessageIds.length) % _matchingMessageIds.length;
     });
-    _scrollToMatch(_matchingIndices[_currentMatchIndex]);
+    _scrollToMatch();
   }
 
-  void _scrollToMatch(int matchIdx) {
-    if (!_scrollCtrl.hasClients) return;
-    final double targetOffset = (matchIdx * 68.0).clamp(0.0, _scrollCtrl.position.maxScrollExtent);
-    _scrollCtrl.animateTo(
-      targetOffset,
-      duration: const Duration(milliseconds: 250),
-      curve: Curves.easeOutCubic,
-    );
+  void _scrollToMatch() {
+    if (_matchingMessageIds.isEmpty) return;
+    final id = _matchingMessageIds[_currentMatchIndex];
+    final message = _messages.where((message) => message.id == id).firstOrNull;
+    if (message != null) _setHistoryAnchor(message);
   }
 
   Widget _buildKeyChangedBanner(AppTheme theme) {
@@ -1485,8 +1582,6 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
           ElevatedButton(
             key: const Key('key_changed_verify_button'),
             onPressed: () async {
-              E2EEService.clearKeyChangedWarning(widget.partnerId);
-              if (mounted) setState(() {});
               await EncryptionVerificationModal.show(
                 context,
                 partnerId: widget.partnerId,
@@ -1504,7 +1599,6 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
               elevation: 0,
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
               minimumSize: Size.zero,
-              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
               shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
             ),
             child: const Text(
@@ -1518,6 +1612,32 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
   }
 
   // ── App Bar ───────────────────────────────────────────────────────────────
+  Widget _buildConnectionBanner() => Material(
+    color: _surf,
+    child: Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      child: Row(
+        children: [
+          Icon(Icons.cloud_off_outlined, color: _sub, size: 18),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Semantics(
+              liveRegion: true,
+              child: Text(
+                _messages.isEmpty ? 'Could not connect' : 'Offline · Showing saved messages',
+                style: TextStyle(color: _text),
+              ),
+            ),
+          ),
+          TextButton(
+            onPressed: () => _syncMessagesLive(refreshCalls: true),
+            child: const Text('Reconnect'),
+          ),
+        ],
+      ),
+    ),
+  );
+
   Widget _buildAppBar() {
     if (_isSearching) {
       return _buildSearchBarAppBar();
@@ -1605,8 +1725,10 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
                             padding: const EdgeInsets.only(top: 1),
                             child: Text(
                               _isPartnerTyping
-                                  ? 'typing…'
+                                  ? 'Typing…'
                                   : (_isOnline ? 'Online' : 'Offline'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
                               style: TextStyle(
                                 fontFamily: 'Inter',
                                 color: _isPartnerTyping
@@ -1662,14 +1784,22 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
           ),
           // 4. Passcode Lock Button
           const PasscodeLockButton(),
-          const SizedBox(width: 2),
+          PopupMenuButton<VoidCallback>(
+            tooltip: 'Chat menu',
+            onSelected: (action) => action(),
+            itemBuilder: (_) => [
+              PopupMenuItem(value: _openLeft, child: const Text('Memories')),
+              PopupMenuItem(value: _openGallery, child: const Text('Shared gallery')),
+              PopupMenuItem(value: _openRight, child: const Text('Settings')),
+            ],
+          ),
         ],
       ),
     );
   }
 
   Widget _buildSearchBarAppBar() {
-    final totalMatches = _matchingIndices.length;
+    final totalMatches = _matchingMessageIds.length;
     final matchText = _searchQuery.isEmpty
         ? ""
         : (totalMatches > 0
@@ -1688,6 +1818,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
           IconButton(
             icon: Icon(Icons.arrow_back_rounded, color: _text, size: 22),
             onPressed: _closeSearch,
+            tooltip: 'Close search',
           ),
           Expanded(
             child: TextField(
@@ -1724,10 +1855,12 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
             IconButton(
               icon: Icon(Icons.keyboard_arrow_up_rounded, color: totalMatches > 0 ? _text : _sub, size: 24),
               onPressed: totalMatches > 0 ? _prevMatch : null,
+              tooltip: 'Previous match',
             ),
             IconButton(
               icon: Icon(Icons.keyboard_arrow_down_rounded, color: totalMatches > 0 ? _text : _sub, size: 24),
               onPressed: totalMatches > 0 ? _nextMatch : null,
+              tooltip: 'Next match',
             ),
             IconButton(
               icon: Icon(Icons.close_rounded, color: _sub, size: 20),
@@ -1743,13 +1876,56 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
   }
 
   // ── Message List ──────────────────────────────────────────────────────────
-  Widget _buildMsgList() {
-    final visible = _messages.where((m) => !_deletedIds.contains(m.id)).toList();
+  List<Message> get _visibleMessages => [
+    ..._messages.where((m) => !_deletedIds.contains(m.id)),
+    ..._outbox.values.map((pending) => pending.message),
+  ];
 
+  Widget _buildChatHistory() {
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        NotificationListener<ScrollMetricsNotification>(
+          onNotification: (_) {
+            _scheduleLatestPositionUpdate();
+            return false;
+          },
+          child: _buildMsgList(),
+        ),
+        if (!_loading && !_isSearching)
+          PositionedDirectional(
+            end: 14,
+            bottom: 12,
+            child: ValueListenableBuilder<bool>(
+              valueListenable: _awayFromLatest,
+              builder: (context, away, _) {
+                if ((!away && _unseenMessages == 0) ||
+                    (_messages.isEmpty && _outbox.isEmpty)) {
+                  return const SizedBox.shrink();
+                }
+                return FilledButton.tonalIcon(
+                  onPressed: _jumpToLatest,
+                  icon: const Icon(Icons.keyboard_arrow_down_rounded),
+                  label: Text(switch (_unseenMessages) {
+                    0 => 'Latest',
+                    1 => '1 new message',
+                    final count => '$count new messages',
+                  }),
+                );
+              },
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _buildMsgList() {
+    final visible = _visibleMessages;
     if (_loading) {
       return Center(child: CircularProgressIndicator(color: _rose, strokeWidth: 2));
     }
     if (visible.isEmpty) {
+      if (_chatOffline) return const SizedBox.expand();
       return Center(
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -1764,22 +1940,67 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
       );
     }
 
-    return ListView.builder(
-      controller: _scrollCtrl,
-      padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
-      itemCount: visible.length,
-      itemBuilder: (ctx, i) {
-        final msg = visible[i];
-        final isMe = msg.senderId == _myId;
-        final showDateSep = i == 0 || !_sameDay(visible[i - 1].createdAt, msg.createdAt);
-        return Column(
+    // Keep the viewport anchored between two lazy lists. New messages grow
+    // below the anchor without shifting rows above it.
+    final anchor = _historyAnchor ?? visible.last;
+    var split = visible.indexWhere((message) => message.id == anchor.id);
+    if (split < 0) {
+      split = visible.indexWhere((message) => !message.createdAt.isBefore(anchor.createdAt));
+    }
+    if (split < 0) split = visible.length - 1;
+    final indices = {for (var i = 0; i < visible.length; i++) visible[i].id: i};
+    const center = ValueKey('chat-history-anchor');
+
+    Widget messageRow(int index) {
+      final msg = visible[index];
+      final showDate = index == 0 || !_sameDay(visible[index - 1].createdAt, msg.createdAt);
+      return IndexedSemantics(
+        key: ValueKey(msg.id),
+        index: index,
+        child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            if (showDateSep) _dateSep(msg.createdAt),
-            _msgBubble(msg, isMe),
+            if (showDate) _dateSep(msg.createdAt),
+            _msgBubble(msg, msg.senderId == _myId),
           ],
-        );
-      },
+        ),
+      );
+    }
+
+    return CustomScrollView(
+      key: const ValueKey('chat-history'),
+      controller: _scrollCtrl,
+      reverse: true,
+      center: center,
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+      semanticChildCount: visible.length,
+      slivers: [
+        SliverPadding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+          sliver: SliverList.builder(
+            itemCount: visible.length - split - 1,
+            addSemanticIndexes: false,
+            findChildIndexCallback: (key) {
+              final index = indices[(key as ValueKey<int>).value];
+              return index != null && index > split ? index - split - 1 : null;
+            },
+            itemBuilder: (_, index) => messageRow(split + index + 1),
+          ),
+        ),
+        SliverPadding(
+          key: center,
+          padding: const EdgeInsets.fromLTRB(16, 16, 16, 0),
+          sliver: SliverList.builder(
+            itemCount: split + 1,
+            addSemanticIndexes: false,
+            findChildIndexCallback: (key) {
+              final index = indices[(key as ValueKey<int>).value];
+              return index != null && index <= split ? split - index : null;
+            },
+            itemBuilder: (_, index) => messageRow(split - index),
+          ),
+        ),
+      ],
     );
   }
 
@@ -1835,7 +2056,8 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
   }
 
   Widget _msgBubble(Message msg, bool isMe) {
-    if (msg.content.startsWith("CALL_LOG:")) {
+    final pending = _outbox[msg.id];
+    if (pending == null && msg.content.startsWith("CALL_LOG:")) {
       return _buildCallLogBubble(msg, isMe);
     }
     final reaction = _reactions[msg.id];
@@ -1843,8 +2065,9 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
     final screenWidth = MediaQuery.of(context).size.width;
     final maxBubbleWidth = screenWidth * 0.78;
 
+    final isSearchMatch = _matchingMessageIds.elementAtOrNull(_currentMatchIndex) == msg.id;
     return GestureDetector(
-      onLongPress: () => _showMsgOptions(msg),
+      onLongPress: pending == null ? () => _showMsgOptions(msg) : null,
       child: Padding(
         padding: const EdgeInsets.only(bottom: 4),
         child: Column(
@@ -1869,7 +2092,9 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
                     bottomLeft: Radius.circular(isMe ? 16 : 4),
                     bottomRight: Radius.circular(isMe ? 4 : 16),
                   ),
-                  border: isMe ? null : Border.all(color: theme.border, width: 1),
+                  border: isSearchMatch
+                      ? Border.all(color: theme.focusRing, width: 2)
+                      : (isMe ? null : Border.all(color: theme.border)),
                 ),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.end,
@@ -1877,6 +2102,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
                   children: [
                     if (msg.mediaAttachments.isNotEmpty)
                       ...msg.mediaAttachments.map((media) => ChatMediaBubble(
+                            key: ValueKey(media.id),
                             media: media,
                             token: _userToken,
                             isMe: isMe,
@@ -1897,8 +2123,9 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
                       ),
                     const SizedBox(height: 4),
                     // Timestamp & Edited indicator
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
+                    Wrap(
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      spacing: 3,
                       children: [
                         if (msg.isEdited) ...[
                           Icon(
@@ -1929,8 +2156,18 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
                             fontFeatures: const [FontFeature.tabularFigures()],
                           ),
                         ),
+                        if (isMe && pending?.failed != true)
+                          Text(
+                            pending == null ? 'Sent' : 'Sending…',
+                            style: TextStyle(color: theme.onBubbleSent, fontSize: 11),
+                          ),
                       ],
                     ),
+                    if (pending?.failed == true)
+                      TextButton(
+                        onPressed: _isSending ? null : () => _deliverMessage(pending!),
+                        child: Text('Tap to retry', style: TextStyle(color: theme.onBubbleSent)),
+                      ),
                   ],
                 ),
               ),
@@ -2181,90 +2418,6 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
     return "${s}s";
   }
 
-  // ── Floating Typing Indicator Bubble ──────────────────────────────────────
-  Widget _buildFloatingTypingIndicator() {
-    return AnimatedSwitcher(
-      duration: const Duration(milliseconds: 260),
-      switchInCurve: Curves.easeOutBack,
-      switchOutCurve: Curves.easeIn,
-      transitionBuilder: (child, anim) => SlideTransition(
-        position: Tween<Offset>(begin: const Offset(0, 0.45), end: Offset.zero).animate(anim),
-        child: FadeTransition(opacity: anim, child: child),
-      ),
-      child: _isPartnerTyping
-          ? Align(
-              alignment: Alignment.centerLeft,
-              child: Container(
-                key: const ValueKey("typing_bubble"),
-                margin: const EdgeInsets.only(left: 18, bottom: 6, top: 2),
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
-                decoration: BoxDecoration(
-                  color: _surf,
-                  borderRadius: BorderRadius.circular(20),
-                  border: Border.all(color: _border),
-                  boxShadow: [
-                    BoxShadow(
-                      color: Colors.black.withOpacity(_isDark ? 0.22 : 0.07),
-                      blurRadius: 8,
-                      offset: const Offset(0, 2),
-                    ),
-                  ],
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    _buildBouncingDots(),
-                    const SizedBox(width: 8),
-                    Text(
-                      "${widget.partnerName} is typing…",
-                      style: TextStyle(
-                        color: _rose,
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        fontStyle: FontStyle.italic,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            )
-          : const SizedBox.shrink(key: ValueKey("typing_none")),
-    );
-  }
-
-  Widget _buildBouncingDots() {
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: List.generate(3, (i) {
-        return AnimatedBuilder(
-          animation: _pulseCtrl,
-          builder: (ctx, child) {
-            final delay = i * 0.28;
-            final val = ((_pulseCtrl.value + delay) % 1.0);
-            final bounce = -4.0 * (0.5 - (val - 0.5).abs());
-            return Transform.translate(
-              offset: Offset(0, bounce),
-              child: Container(
-                width: 5,
-                height: 5,
-                margin: const EdgeInsets.symmetric(horizontal: 1.5),
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: _rose,
-                  boxShadow: [
-                    BoxShadow(
-                      color: _rose.withOpacity(0.55),
-                      blurRadius: 3,
-                    ),
-                  ],
-                ),
-              ),
-            );
-          },
-        );
-      }),
-    );
-  }
 
   // ── Context Bar (reply / edit indicator) ──────────────────────────────────
   Widget _buildContextBar() {
@@ -2312,7 +2465,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
             onTap: () {
               final wasEditing = _editingMsg != null;
               setState(() { _replyingTo = null; _editingMsg = null; });
-              if (wasEditing) _msgCtrl.clear();
+              if (wasEditing) _restoreComposerDraft();
             },
             child: Icon(Icons.close_rounded, color: _sub, size: 20),
           ),
@@ -2340,24 +2493,6 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
               style: const TextStyle(color: Colors.redAccent, fontSize: 13, fontWeight: FontWeight.w500),
             ),
           ),
-          if (_lastFailedSendText != null)
-            TextButton(
-              onPressed: () {
-                final retryText = _lastFailedSendText!;
-                setState(() {
-                  _sendErrorMessage = null;
-                  _lastFailedSendText = null;
-                  _msgCtrl.text = retryText;
-                });
-                _sendMessage();
-              },
-              style: TextButton.styleFrom(
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                minimumSize: Size.zero,
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-              ),
-              child: const Text("Retry", style: TextStyle(color: Colors.redAccent, fontSize: 13, fontWeight: FontWeight.bold)),
-            ),
           IconButton(
             icon: const Icon(Icons.close_rounded, color: Colors.redAccent, size: 16),
             padding: EdgeInsets.zero,
@@ -2547,57 +2682,38 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
                 ),
                 const SizedBox(width: 8),
                 if (!_hasInputText && _selectedImage == null && _selectedFileName == null && _editingMsg == null)
-                  // Microphone Button: Tap or Hold to Record Voice Note
-                  GestureDetector(
-                    onTap: _isSending ? null : _startRecording,
-                    onLongPressStart: (_) => _startRecording(),
-                    child: Container(
-                      width: 40,
-                      height: 40,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: theme.surfaceRaised,
-                        border: Border.all(color: theme.border, width: 1),
-                      ),
-                      child: Icon(
+                  IconButton(
+                    tooltip: 'Record voice note',
+                    onPressed: _isSending ? null : _startRecording,
+                    style: IconButton.styleFrom(
+                      backgroundColor: theme.surfaceRaised,
+                      side: BorderSide(color: theme.border),
+                    ),
+                    icon: Icon(
                         Icons.mic_rounded,
                         color: theme.accentFill,
                         size: 22,
-                      ),
                     ),
                   )
                 else
                   // Send / Edit Button
-                  GestureDetector(
-                    onTap: _isSending ? null : _sendMessage,
-                    child: AnimatedContainer(
-                      duration: const Duration(milliseconds: 150),
-                      width: 40,
-                      height: 40,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: _isSending
-                            ? theme.surfaceRaised
-                            : theme.accentFill,
-                        border: _isSending ? Border.all(color: theme.border, width: 1) : null,
-                      ),
-                      child: _isSending
-                          ? Center(
-                              child: SizedBox(
-                                width: 16,
-                                height: 16,
-                                child: CircularProgressIndicator(
-                                  color: theme.accentFill,
-                                  strokeWidth: 2,
-                                ),
-                              ),
-                            )
-                          : Icon(
-                              _editingMsg != null ? Icons.check_rounded : Icons.arrow_upward_rounded,
-                              color: theme.onAccent,
-                              size: 20,
-                            ),
+                  IconButton(
+                    tooltip: _editingMsg != null ? 'Save edit' : 'Send message',
+                    onPressed: _isSending ? null : _sendMessage,
+                    style: IconButton.styleFrom(
+                      backgroundColor: theme.accentFill,
+                      disabledBackgroundColor: theme.surfaceRaised,
                     ),
+                    icon: _isSending
+                        ? SizedBox.square(
+                            dimension: 16,
+                            child: CircularProgressIndicator(color: theme.accentFill, strokeWidth: 2),
+                          )
+                        : Icon(
+                            _editingMsg != null ? Icons.check_rounded : Icons.arrow_upward_rounded,
+                            color: theme.onAccent,
+                            size: 20,
+                          ),
                   ),
               ],
             ),
@@ -2672,7 +2788,9 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
           const SizedBox(height: 6),
           // Actions
           _sheetAction(ctx, Icons.reply_rounded, 'Reply', () {
+            final wasEditing = _editingMsg != null;
             setState(() { _replyingTo = msg; _editingMsg = null; });
+            if (wasEditing) _restoreComposerDraft();
             _msgCtrl.selection = TextSelection.fromPosition(TextPosition(offset: _msgCtrl.text.length));
           }),
           if (isMe && msg.mediaAttachments.isEmpty && DateTime.now().toUtc().difference(msg.createdAt.toUtc()).inSeconds < 900)
@@ -3022,19 +3140,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
                         title: "Shared Media Gallery",
                         subtitle: "Photos, videos, audio & files",
                         showChevron: true,
-                        onTap: () {
-                          _closeAll();
-                          Navigator.push(
-                            context,
-                            MaterialPageRoute(
-                              builder: (_) => MediaGalleryScreen(
-                                partnerId: widget.partnerId,
-                                partnerName: widget.partnerName,
-                                token: _userToken,
-                              ),
-                            ),
-                          );
-                        },
+                        onTap: _openGallery,
                       ),
                     ],
                   ),
@@ -3101,7 +3207,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
                       ),
                     ],
                   ),
-                  SectionGroup(
+                  if (ApiService.allowsDeveloperServer) SectionGroup(
                     title: "Network & Connection",
                     children: [
                       AppListTile(

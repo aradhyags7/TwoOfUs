@@ -9,6 +9,7 @@ import '../utils/session.dart';
 
 class ApiService {
   static const String productionServerUrl = "https://twoofus.onrender.com";
+  static const bool allowsDeveloperServer = kDebugMode;
   static const String _serverPrefKey = "custom_server_base_url";
   static const String _lastWorkingPrefKey = "last_working_server_url";
   static String? _customBaseUrl;
@@ -91,6 +92,7 @@ class ApiService {
 
   /// Loads configured custom server address on app startup and triggers background discovery
   static Future<void> initServerConfig() async {
+    if (!allowsDeveloperServer) return;
     try {
       final prefs = await SharedPreferences.getInstance();
       _customBaseUrl = prefs.getString(_serverPrefKey);
@@ -121,6 +123,7 @@ class ApiService {
 
   /// Sets and persists custom backend base URL
   static Future<void> setCustomBaseUrl(String? url) async {
+    if (!allowsDeveloperServer) return;
     try {
       final prefs = await SharedPreferences.getInstance();
       if (url == null || url.trim().isEmpty) {
@@ -143,7 +146,7 @@ class ApiService {
   /// Live test connection to backend
   static Future<bool> testConnection([String? testUrl]) async {
     try {
-      String target = testUrl ?? baseUrl;
+      String target = allowsDeveloperServer ? (testUrl ?? baseUrl) : baseUrl;
       if (!target.startsWith("http://") && !target.startsWith("https://")) {
         target = "https://$target";
       }
@@ -176,6 +179,7 @@ class ApiService {
 
   /// Fast parallel candidate probing & subnet scanning to discover server on any network
   static Future<String?> autoDiscoverServer({bool forceScan = false}) async {
+    if (!allowsDeveloperServer) return null;
     if (_isDiscovering) return _discoveredBaseUrl;
     _isDiscovering = true;
     try {
@@ -339,6 +343,7 @@ class ApiService {
   }
 
   static String get baseUrl {
+    if (!allowsDeveloperServer) return productionServerUrl;
     if (_customBaseUrl != null && _customBaseUrl!.isNotEmpty) {
       return _customBaseUrl!;
     }
@@ -930,7 +935,7 @@ class ApiService {
         Uri.parse('$baseUrl/keys/public'),
         headers: headers,
         body: jsonEncode({'public_key': publicKey}),
-      );
+      ).timeout(const Duration(seconds: 5));
       return response.statusCode == 200;
     } catch (e) {
       return false;
@@ -943,7 +948,7 @@ class ApiService {
       final response = await http.get(
         Uri.parse('$baseUrl/keys/$userId'),
         headers: headers,
-      );
+      ).timeout(const Duration(seconds: 5));
       if (response.statusCode == 200) {
         final data = jsonDecode(response.body);
         return data['public_key'] as String?;
@@ -955,6 +960,25 @@ class ApiService {
   }
 
   static Future<bool> sendMessage(
+    int senderId,
+    int receiverId,
+    String content, {
+    String? nonce,
+    bool isEncrypted = false,
+    List<int> mediaIds = const [],
+    String? token,
+  }) async =>
+      await sendMessageWithId(
+        senderId,
+        receiverId,
+        content,
+        nonce: nonce,
+        isEncrypted: isEncrypted,
+        mediaIds: mediaIds,
+        token: token,
+      ) != null;
+
+  static Future<int?> sendMessageWithId(
     int senderId,
     int receiverId,
     String content, {
@@ -976,15 +1000,17 @@ class ApiService {
           'is_encrypted': isEncrypted,
           'media_ids': mediaIds,
         }),
-      );
+      ).timeout(const Duration(seconds: 15));
 
       if (response.statusCode == 400) {
         checkFailClosedError(response.statusCode, response.body);
       }
 
-      return response.statusCode == 200;
+      if (response.statusCode != 200) return null;
+      final body = jsonDecode(response.body);
+      return body is Map ? body['message_id'] as int? : null;
     } catch (e) {
-      return false;
+      return null;
     }
   }
 
@@ -1052,20 +1078,26 @@ class ApiService {
   }
 
   static Future<Uint8List?> fetchAuthenticatedBytes(String url, String token) async {
+    final client = http.Client();
     try {
+      final uri = Uri.parse(url);
+      if (uri.origin != Uri.parse(baseUrl).origin || uri.userInfo.isNotEmpty) {
+        return null;
+      }
       final authToken = token.isNotEmpty ? token : (await Session.getToken() ?? '');
-      final response = await http.get(
-        Uri.parse(url),
-        headers: {
-          'Authorization': 'Bearer $authToken',
-        },
-      );
+      if (authToken.isEmpty) return null;
+      final request = http.Request('GET', uri)
+        ..followRedirects = false
+        ..headers['Authorization'] = 'Bearer $authToken';
+      final response = await http.Response.fromStream(await client.send(request));
       if (response.statusCode == 200) {
         return response.bodyBytes;
       }
       return null;
     } catch (e) {
       return null;
+    } finally {
+      client.close();
     }
   }
 
@@ -1129,7 +1161,7 @@ class ApiService {
     }
   }
 
-  static Future<List<dynamic>> getMessages(
+  static Future<List<dynamic>?> getMessages(
     int user1,
     int user2, {
     String? token,
@@ -1139,14 +1171,14 @@ class ApiService {
       final response = await http.get(
         Uri.parse('$baseUrl/messages/$user1/$user2'),
         headers: headers,
-      );
+      ).timeout(const Duration(seconds: 10));
 
       if (response.statusCode == 200) {
         return jsonDecode(response.body);
       }
-      return [];
+      return null;
     } catch (e) {
-      return [];
+      return null;
     }
   }
 
@@ -1573,7 +1605,7 @@ class ApiService {
     }
   }
 
-  static Future<List<dynamic>> getCallHistory(
+  static Future<List<dynamic>?> getCallHistory(
     int partnerId, {
     String? token,
   }) async {
@@ -1582,13 +1614,13 @@ class ApiService {
       final response = await http.get(
         Uri.parse('$baseUrl/call/history/$partnerId'),
         headers: headers,
-      );
+      ).timeout(const Duration(seconds: 10));
       if (response.statusCode == 200) {
         return jsonDecode(response.body) as List<dynamic>;
       }
-      return [];
+      return null;
     } catch (e) {
-      return [];
+      return null;
     }
   }
 

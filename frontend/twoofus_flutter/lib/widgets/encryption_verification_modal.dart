@@ -92,14 +92,14 @@ class _EncryptionVerificationModalState extends State<EncryptionVerificationModa
       final code = await E2EEService.generateSafetyCode(_myPubKey!, _partnerPubKey!);
       if (mounted) {
         setState(() {
-          _safetyCode = code;
+          _safetyCode = code.isEmpty ? 'Safety code unavailable' : code;
           _loading = false;
         });
       }
     } else {
       if (mounted) {
         setState(() {
-          _safetyCode = "04829 19381 74920 41551 93841 02749 10834 91823 49012 83749 10293 84710";
+          _safetyCode = 'Safety code unavailable';
           _loading = false;
         });
       }
@@ -112,6 +112,7 @@ class _EncryptionVerificationModalState extends State<EncryptionVerificationModa
   }
 
   Future<void> _toggleVerifiedStatus() async {
+    if (!_isVerified && !_hasSafetyCode) return;
     HapticFeedback.heavyImpact();
     final newStatus = !_isVerified;
     await E2EEService.setPartnerVerified(widget.partnerId, newStatus);
@@ -147,7 +148,11 @@ class _EncryptionVerificationModalState extends State<EncryptionVerificationModa
     }
   }
 
-  void _verifyScannedOrPastedCode(String input) {
+  bool get _hasSafetyCode => _safetyCode.replaceAll(' ', '').length == 60 &&
+      RegExp(r'^[0-9 ]+$').hasMatch(_safetyCode);
+
+  Future<void> _verifyScannedOrPastedCode(String input) async {
+    if (!_hasSafetyCode) return;
     final trimmed = input.trim();
     if (trimmed.isEmpty) return;
 
@@ -162,13 +167,14 @@ class _EncryptionVerificationModalState extends State<EncryptionVerificationModa
 
     final myCleanCode = _safetyCode.replaceAll(RegExp(r'[^0-9]'), '');
     final isMatch = extractedCode == myCleanCode;
+    if (isMatch) await E2EEService.setPartnerVerified(widget.partnerId, true);
+    if (!mounted) return;
 
     HapticFeedback.mediumImpact();
     setState(() {
       _compareResult = isMatch;
       if (isMatch) {
         _isVerified = true;
-        E2EEService.setPartnerVerified(widget.partnerId, true);
       }
     });
 
@@ -383,9 +389,11 @@ class _EncryptionVerificationModalState extends State<EncryptionVerificationModa
             // Tab 0: 60-Digit Number Grid | Tab 1: Real QR Code
             AnimatedSwitcher(
               duration: const Duration(milliseconds: 200),
-              child: _activeTab == 0
-                  ? _buildNumberGridTab(blocks, theme, accent)
-                  : _buildQRCodeTab(theme, accent),
+              child: _loading || _hasSafetyCode
+                  ? (_activeTab == 0 || _loading
+                      ? _buildNumberGridTab(blocks, theme, accent)
+                      : _buildQRCodeTab(theme, accent))
+                  : const Text('Safety code unavailable. Try again when both devices are online.'),
             ),
             const SizedBox(height: 18),
 
@@ -420,7 +428,7 @@ class _EncryptionVerificationModalState extends State<EncryptionVerificationModa
                 _isVerified ? Icons.restart_alt_rounded : Icons.verified_user_rounded,
                 size: 18,
               ),
-              onPressed: _toggleVerifiedStatus,
+              onPressed: _hasSafetyCode || _isVerified ? _toggleVerifiedStatus : null,
             ),
             const SizedBox(height: 10),
 

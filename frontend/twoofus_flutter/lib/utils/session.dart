@@ -16,6 +16,19 @@ import '../services/fcm_client_service.dart';
 /// the plaintext copy is deleted.
 class Session {
   static const _storage = FlutterSecureStorage();
+  static final _chatDrafts = <(int, int), String>{};
+
+  static String getChatDraft(int userId, int partnerId) =>
+      _chatDrafts[(userId, partnerId)] ?? '';
+
+  static void setChatDraft(int userId, int partnerId, String text) {
+    final conversation = (userId, partnerId);
+    if (text.trim().isEmpty) {
+      _chatDrafts.remove(conversation);
+    } else {
+      _chatDrafts[conversation] = text;
+    }
+  }
 
   // SharedPreferences keys (non-sensitive metadata only)
   static const String _kUserId = "user_id";
@@ -122,6 +135,7 @@ class Session {
   }
 
   static Future<void> clearPartner() async {
+    _chatDrafts.clear();
     CallService.stopIncomingCallWatcher();
     E2EEService.clearSessionCaches();
     final prefs = await SharedPreferences.getInstance();
@@ -130,6 +144,7 @@ class Session {
   }
 
   static Future<void> logout() async {
+    _chatDrafts.clear();
     CallService.stopIncomingCallWatcher();
     E2EEService.clearSessionCaches();
 
