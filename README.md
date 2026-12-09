@@ -336,10 +336,12 @@ Neon provides serverless PostgreSQL that scales to zero and drops idle connectio
     DATABASE_URL=postgresql://<user>:<password>@<endpoint>-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require
     ```
 * **Direct Connection (Optional for Migrations)**:
-  - If desired for heavy administrative DDL operations, set `DATABASE_URL_DIRECT` to your direct (unpooled) Neon URL. If omitted, startup auto-migrations safely run over `DATABASE_URL`.
+  - Set `DATABASE_URL_DIRECT` to the direct (unpooled) URL for the same database when available. If omitted, startup migrations use `DATABASE_URL`.
 * **SSL and Channel Binding**:
   - Keep `sslmode=require` in the query string.
   - If `channel_binding=require` is present and unsupported by the client libpq or pooler, the backend automatically strips the parameter and falls back to standard SCRAM-SHA-256 over TLS without crashing.
+
+On Render or with `ENV=production`, the backend requires a PostgreSQL `DATABASE_URL` at startup. If configured, `DATABASE_URL_DIRECT` must also be PostgreSQL. Local development can use SQLite by leaving `DATABASE_URL` unset.
 
 ---
 
