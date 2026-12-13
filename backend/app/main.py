@@ -77,7 +77,7 @@ from .core.rate_limiter import (
     rate_limit_reset,
 )
 from .services.storage import (
-    storage_backend,
+    storage_for,
     get_storage_health,
     validate_file,
     save_upload_file,
@@ -103,6 +103,8 @@ def run_auto_migrations(target_engine=None):
 try:
     run_auto_migrations(migration_engine)
 except Exception as e:
+    if settings.is_production():
+        raise
     print("\n" + "=" * 60)
     print(" [DATABASE INITIALIZATION NOTICE]")
     print(f" Could not connect to database on startup: {e}")
@@ -177,8 +179,6 @@ async def on_startup():
     secure_call_manager.start_revocation_listener()
 
 
-os.makedirs("uploads/avatars", exist_ok=True)
-os.makedirs("uploads/memories", exist_ok=True)
 ensure_media_dirs()
 
 @app.get("/uploads/{file_path:path}")
@@ -230,7 +230,7 @@ def serve_uploaded_file(
     else:
         raise HTTPException(status_code=403, detail="Direct access to this resource is prohibited")
 
-    stream_res = storage_backend.get_stream(clean_path)
+    stream_res = storage_for(db).get_stream(clean_path)
     if stream_res is None:
         raise HTTPException(status_code=404, detail="File no longer available")
     stream, content_type, content_len = stream_res
@@ -1390,7 +1390,7 @@ def get_me(
 # Media Upload & Management
 # ==========================
 @app.post("/media/upload", response_model=List[MediaUploadResponse])
-async def upload_media(
+def upload_media(
     receiver_id: int = Form(...),
     is_encrypted: Optional[str] = Form(None),
     is_view_once: Optional[str] = Form(None),
@@ -1444,7 +1444,7 @@ async def upload_media(
 
         media_type, ext = validate_file(file, file_size)
         stored_filename, storage_path, thumbnail_path, width, height = save_upload_file(
-            file, media_type, ext, is_encrypted=is_enc_bool
+            file, media_type, ext, is_encrypted=is_enc_bool, backend=storage_for(db)
         )
 
         sanitized_filename = f"enc_{stored_filename}" if is_enc_bool else (file.filename or f"attachment{ext}")
@@ -1470,8 +1470,7 @@ async def upload_media(
             ciphertext_hash=ciphertext_hash
         )
         db.add(media_record)
-        db.commit()
-        db.refresh(media_record)
+        db.flush()
 
         responses.append(MediaUploadResponse(
             media_id=int(str(media_record.id)),
@@ -1485,6 +1484,7 @@ async def upload_media(
             is_view_once=is_vo_bool
         ))
 
+    db.commit()
     return responses
 
 
@@ -1734,7 +1734,7 @@ def delete_message(
     # Clean up physical storage files for all associated media
     attached_media = db.query(Media).filter(Media.message_id == message_id).all()
     for m in attached_media:
-        delete_physical_file(str(m.storage_path), str(m.thumbnail_path) if m.thumbnail_path else None)
+        delete_physical_file(db, str(m.storage_path), str(m.thumbnail_path) if m.thumbnail_path else None)
         db.delete(m)
 
     db.delete(message)
@@ -1768,7 +1768,7 @@ def clear_conversation_messages(
     for msg in messages:
         attached_media = db.query(Media).filter(Media.message_id == msg.id).all()
         for m in attached_media:
-            delete_physical_file(str(m.storage_path), str(m.thumbnail_path) if m.thumbnail_path else None)
+            delete_physical_file(db, str(m.storage_path), str(m.thumbnail_path) if m.thumbnail_path else None)
             db.delete(m)
         db.delete(msg)
 
@@ -1854,7 +1854,7 @@ def get_media_info(
     verify_media_access(db, media, user_id)
 
     # Server-side View Once expiration enforcement
-    if media.is_view_once and (media.is_expired or not storage_backend.exists(str(media.storage_path))):
+    if media.is_view_once and (media.is_expired or not storage_for(db).exists(str(media.storage_path))):
         raise HTTPException(
             status_code=410,
             detail="This View Once media has expired and has been securely purged."
@@ -1888,15 +1888,13 @@ def download_media_file(
             "is_expired": True,
             "viewed_at": datetime.now(timezone.utc)
         })
-        db.commit()
-
-        if rows_updated == 0 or not storage_backend.exists(storage_p):
+        if rows_updated == 0:
             raise HTTPException(
                 status_code=410,
                 detail="This View Once media has expired and has been securely purged."
             )
 
-        stream_res = storage_backend.get_stream(storage_p)
+        stream_res = storage_for(db).get_stream(storage_p)
         if stream_res is None:
             raise HTTPException(
                 status_code=410,
@@ -1907,7 +1905,8 @@ def download_media_file(
         content_bytes = b"".join(stream)
 
         # Shred physical file / bucket object immediately
-        delete_physical_file(storage_p, str(media.thumbnail_path) if media.thumbnail_path else None)
+        delete_physical_file(db, storage_p, str(media.thumbnail_path) if media.thumbnail_path else None)
+        db.commit()
 
         from fastapi.responses import Response
         return Response(
@@ -1920,7 +1919,7 @@ def download_media_file(
             }
         )
 
-    stream_res = storage_backend.get_stream(storage_p)
+    stream_res = storage_for(db).get_stream(storage_p)
     if stream_res is None:
         raise HTTPException(status_code=404, detail="File no longer available")
 
@@ -1951,16 +1950,16 @@ def download_media_thumbnail(
 
     verify_media_access(db, media, user_id)
 
-    if media.is_view_once and (media.is_expired or not storage_backend.exists(str(media.storage_path))):
+    if media.is_view_once and (media.is_expired or not storage_for(db).exists(str(media.storage_path))):
         raise HTTPException(
             status_code=410,
             detail="This View Once media has expired and has been securely purged."
         )
 
     thumb_p = str(media.thumbnail_path) if media.thumbnail_path else None
-    target_key = thumb_p if (thumb_p and storage_backend.exists(thumb_p)) else str(media.storage_path)
+    target_key = thumb_p if (thumb_p and storage_for(db).exists(thumb_p)) else str(media.storage_path)
 
-    stream_res = storage_backend.get_stream(target_key)
+    stream_res = storage_for(db).get_stream(target_key)
     if stream_res is None:
         raise HTTPException(status_code=404, detail="File no longer available")
 
@@ -2044,7 +2043,7 @@ def delete_single_media(
     if media.sender_id != user_id:
         raise HTTPException(status_code=403, detail="Only sender can delete this media file")
 
-    delete_physical_file(str(media.storage_path), str(media.thumbnail_path) if media.thumbnail_path else None)
+    delete_physical_file(db, str(media.storage_path), str(media.thumbnail_path) if media.thumbnail_path else None)
     db.delete(media)
     db.commit()
 
@@ -2368,14 +2367,13 @@ def upload_avatar(
     import uuid
     avatar_key = f"avatars/{uuid.uuid4().hex}{ext}"
 
-    # Remove previous avatar from storage if it exists
-    if user.avatar_url:
-        storage_backend.delete(str(user.avatar_url))
-
-    storage_backend.put(avatar_key, file.file, content_type=file.content_type)
+    previous_avatar = user.avatar_url
+    storage_for(db).put(avatar_key, file.file, content_type=file.content_type)
     file_path = f"uploads/{avatar_key}"
 
     user.avatar_url = file_path
+    if previous_avatar and previous_avatar.startswith("uploads/avatars/"):
+        storage_for(db).delete(previous_avatar)
     db.commit()
 
     return {
@@ -2525,7 +2523,7 @@ def create_memory_entry(
         import uuid
         unique_name = f"{prefix}{uuid.uuid4().hex}{ext}"
         memory_key = f"memories/{unique_name}"
-        storage_backend.put(memory_key, photo.file, content_type="application/octet-stream")
+        storage_for(db).put(memory_key, photo.file, content_type="application/octet-stream")
         image_url = f"uploads/{memory_key}"
 
     entry = DiaryMemory(
@@ -2574,7 +2572,7 @@ def delete_memory_entry(
         raise HTTPException(status_code=403, detail="Forbidden: You cannot delete this entry")
 
     if entry.image_url:
-        storage_backend.delete(str(entry.image_url))
+        storage_for(db).delete(str(entry.image_url))
 
     db.delete(entry)
     db.commit()

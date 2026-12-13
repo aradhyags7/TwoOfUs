@@ -22,20 +22,9 @@ services:
       - key: DATABASE_URL_DIRECT
         sync: false
 
-      # Persistent S3-compatible object storage (Cloudflare R2)
+      # Persist uploads in PostgreSQL in the same transaction as their records.
       - key: STORAGE_BACKEND
-        value: s3
-      - key: S3_ENDPOINT_URL
-        value: "https://<account_id>.r2.cloudflarestorage.com"
-      - key: S3_BUCKET
-        value: twoofus-media
-      - key: S3_REGION
-        value: auto
-      # Cloudflare R2 API Token credentials (secret: configure in Render dashboard)
-      - key: S3_ACCESS_KEY_ID
-        sync: false
-      - key: S3_SECRET_ACCESS_KEY
-        sync: false
+        value: database
 
       # WebRTC STUN/TURN credentials (optional: set in Render dashboard or leave blank for public STUN)
       - key: TURN_HOST

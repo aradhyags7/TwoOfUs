@@ -6,8 +6,11 @@ import uuid
 from abc import ABC, abstractmethod
 from typing import BinaryIO, Iterator, Optional, Tuple, Union
 from fastapi import HTTPException, UploadFile
+from sqlalchemy import Column, Integer, LargeBinary, String, Table, delete, insert, select
+from sqlalchemy.orm import Session
 
 from ..core.config import settings
+from ..core.database import Base, SessionLocal
 
 # Dangerous extensions explicitly prohibited
 BLOCKED_EXTENSIONS = {
@@ -72,6 +75,78 @@ class StorageBackend(ABC):
     def check_health(self) -> str:
         """Reports storage health status: 'ok', 'error', or 'local'."""
         pass
+
+
+upload_chunks = Table(
+    "upload_chunks", Base.metadata,
+    Column("object_key", String, primary_key=True),
+    Column("part", Integer, primary_key=True),
+    Column("content_type", String, nullable=False),
+    Column("total_size", Integer, nullable=False),
+    Column("payload", LargeBinary, nullable=False),
+)
+
+
+class DatabaseStorage(StorageBackend):
+    """Use the request transaction for both the upload and its owning record."""
+
+    def __init__(self, db: Session):
+        self.db = db
+
+    def put(self, key, data, content_type=None):
+        key = _normalize_key(key)
+        source = io.BytesIO(data) if isinstance(data, bytes) else data
+        source.seek(0, os.SEEK_END)
+        size = source.tell()
+        source.seek(0)
+        self.delete(key)
+        part = 0
+        while True:
+            chunk = source.read(512 * 1024)
+            if not chunk and part:
+                break
+            self.db.execute(insert(upload_chunks), {
+                "object_key": key, "part": part, "payload": chunk,
+                "total_size": size,
+                "content_type": content_type or "application/octet-stream",
+            })
+            part += 1
+        return key
+
+    def get_stream(self, key):
+        columns = upload_chunks.c
+        query = select(columns.payload, columns.content_type, columns.total_size).where(
+            columns.object_key == _normalize_key(key)
+        ).order_by(columns.part).execution_options(yield_per=4)
+        rows = self.db.execute(query)
+        first = rows.fetchone()
+        if first is None:
+            rows.close()
+            return None
+
+        def chunks():
+            try:
+                yield first.payload
+                for row in rows:
+                    yield row.payload
+            finally:
+                rows.close()
+
+        return chunks(), first.content_type, first.total_size
+
+    def delete(self, key):
+        self.db.execute(delete(upload_chunks).where(upload_chunks.c.object_key == _normalize_key(key)))
+        return True
+
+    def exists(self, key):
+        query = select(upload_chunks.c.part).where(
+            upload_chunks.c.object_key == _normalize_key(key)
+        ).limit(1)
+        return self.db.scalar(query) is not None
+
+    def check_health(self):
+        self.db.execute(select(upload_chunks.c.part).limit(1)).close()
+        return "ok"
 
 
 class LocalStorage(StorageBackend):
@@ -260,8 +335,14 @@ class S3Storage(StorageBackend):
                 return "error"
 
 
-def _create_storage_backend() -> StorageBackend:
-    backend_type = (os.getenv("STORAGE_BACKEND") or "local").strip().lower()
+def _create_storage_backend() -> Optional[StorageBackend]:
+    production = settings.is_production()
+    backend_type = (os.getenv("STORAGE_BACKEND") or "").strip().lower()
+    backend_type = backend_type or ("database" if production else "local")
+    if backend_type == "database":
+        return None  # Bind to the request's own database session below.
+    if production and backend_type != "s3":
+        raise RuntimeError("Production uploads require database or s3 storage.")
 
     if backend_type == "s3":
         endpoint = os.getenv("S3_ENDPOINT_URL", "").strip()
@@ -271,6 +352,8 @@ def _create_storage_backend() -> StorageBackend:
         region = os.getenv("S3_REGION", "auto").strip() or "auto"
 
         if not (endpoint and bucket and key_id and secret):
+            if production:
+                raise RuntimeError("Incomplete production S3 configuration.")
             print("\n" + "!" * 70)
             print(" [STORAGE CONFIGURATION WARNING] STORAGE_BACKEND is set to 's3', but")
             print(" one or more required S3 environment variables are missing:")
@@ -290,6 +373,8 @@ def _create_storage_backend() -> StorageBackend:
                 region_name=region,
             )
         except Exception as e:
+            if production:
+                raise RuntimeError("Unable to initialize production S3 storage.") from e
             print("\n" + "!" * 70)
             print(f" [STORAGE CONFIGURATION ERROR] Failed to initialize S3Storage: {e}")
             print(" Falling back to LocalStorage.")
@@ -300,7 +385,11 @@ def _create_storage_backend() -> StorageBackend:
 
 
 # Global storage instance
-storage_backend: StorageBackend = _create_storage_backend()
+storage_backend = _create_storage_backend()
+
+
+def storage_for(db: Session) -> StorageBackend:
+    return storage_backend if storage_backend is not None else DatabaseStorage(db)
 
 
 def set_storage_backend(backend: StorageBackend):
@@ -311,6 +400,12 @@ def set_storage_backend(backend: StorageBackend):
 
 def get_storage_health() -> str:
     """Returns 'ok', 'error', or 'local' for /health endpoint."""
+    if storage_backend is None:
+        try:
+            with SessionLocal() as db:
+                return DatabaseStorage(db).check_health()
+        except Exception:
+            return "error"
     return storage_backend.check_health()
 
 
@@ -375,7 +470,9 @@ def save_upload_file(
     file: UploadFile,
     media_type: str,
     ext: str,
-    is_encrypted: bool = False
+    is_encrypted: bool = False,
+    *,
+    backend: StorageBackend,
 ) -> Tuple[str, str, Optional[str], Optional[int], Optional[int]]:
     """
     Saves file with UUID filename into storage_backend under media/{sub_folder}/.
@@ -390,11 +487,7 @@ def save_upload_file(
     object_key = f"media/{sub_folder}/{stored_filename}"
 
     file.file.seek(0)
-    file_bytes = file.file.read()
-    file.file.seek(0)
-
-    # Store file in storage backend
-    storage_backend.put(object_key, file_bytes, content_type=file.content_type)
+    backend.put(object_key, file.file, content_type=file.content_type)
     storage_path = f"uploads/{object_key}"
 
     thumbnail_path = None
@@ -405,7 +498,8 @@ def save_upload_file(
     if media_type == "image" and not is_encrypted:
         try:
             from PIL import Image  # type: ignore
-            with Image.open(io.BytesIO(file_bytes)) as img:
+            file.file.seek(0)
+            with Image.open(file.file) as img:
                 width, height = img.size
                 img.thumbnail((300, 300))
                 if img.mode in ("RGBA", "P"):
@@ -414,7 +508,7 @@ def save_upload_file(
                 img.save(thumb_buffer, "JPEG", quality=80)
                 thumb_buffer.seek(0)
                 thumb_key = f"media/thumbnails/thumb_{stored_filename}"
-                storage_backend.put(thumb_key, thumb_buffer.getvalue(), content_type="image/jpeg")
+                backend.put(thumb_key, thumb_buffer.getvalue(), content_type="image/jpeg")
                 thumbnail_path = f"uploads/{thumb_key}"
         except Exception:
             thumbnail_path = None
@@ -422,12 +516,13 @@ def save_upload_file(
     return stored_filename, storage_path, thumbnail_path, width, height
 
 
-def delete_physical_file(storage_path: Optional[str], thumbnail_path: Optional[str] = None):
+def delete_physical_file(db: Session, storage_path: Optional[str], thumbnail_path: Optional[str] = None):
     """
     Safely removes storage object and optional thumbnail from storage backend.
     """
+    backend = storage_for(db)
     if storage_path:
-        storage_backend.delete(storage_path)
+        backend.delete(storage_path)
 
     if thumbnail_path:
-        storage_backend.delete(thumbnail_path)
+        backend.delete(thumbnail_path)

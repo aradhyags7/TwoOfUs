@@ -345,8 +345,13 @@ On Render or with `ENV=production`, the backend requires a PostgreSQL `DATABASE_
 
 ---
 
-### 2. Persistent Storage (Cloudflare R2 S3-Compatible Bucket)
-Render containers use ephemeral disks that wipe `./uploads` on every deploy. Cloudflare R2 provides zero-egress-fee, persistent object storage.
+### 2. Persistent uploads
+
+Production defaults to `STORAGE_BACKEND=database`. PostgreSQL stores new files in `upload_chunks` in the same transaction as their metadata. Include this table in database backups and account for media when planning database capacity. Local development defaults to disk.
+
+Changing storage backends does not copy older files. Before switching, copy and verify existing objects under their original keys. Keep any existing S3 deployment on `STORAGE_BACKEND=s3` until its objects have been migrated.
+
+#### Optional Cloudflare R2 setup
 
 1. **Create Bucket**:
    - In your [Cloudflare Dashboard](https://dash.cloudflare.com), navigate to **R2** -> **Create bucket** (e.g. `twoofus-media`).
@@ -364,7 +369,7 @@ Render containers use ephemeral disks that wipe `./uploads` on every deploy. Clo
    S3_ACCESS_KEY_ID=<your_r2_access_key_id>
    S3_SECRET_ACCESS_KEY=<your_r2_secret_access_key>
    ```
-   *Note: If `STORAGE_BACKEND=s3` is set but credentials are missing, the server logs a loud warning and falls back to ephemeral `LocalStorage` instead of crashing.*
+   Production startup fails if S3 configuration is incomplete or local disk is selected.
 
 ---
 
@@ -386,7 +391,7 @@ curl https://twoofus.onrender.com/health
 ```
 * Status values:
   - `db`: `"ok"` (successful `SELECT 1`) | `"error"` (connection probe failed)
-  - `storage`: `"ok"` (S3 bucket accessible) | `"local"` (LocalStorage active) | `"error"` (S3 check failed)
+  - `storage` reports `"ok"` for accessible database or S3 storage, `"local"` for development disk storage, and `"error"` when the storage check fails.
 
 ---
 
