@@ -1,7 +1,7 @@
 import os
 import re
 import time
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
 from sqlalchemy.orm import declarative_base, sessionmaker
@@ -56,10 +56,18 @@ DATABASE_URL, DATABASE_URL_DIRECT = database_urls_from_environment()
 def build_engine(url: str):
     """Builds a database engine with pooling tuned for serverless Postgres (Neon)."""
     if url.startswith("sqlite"):
-        return create_engine(
+        sqlite_engine = create_engine(
             url,
             connect_args={"check_same_thread": False}
         )
+
+        @event.listens_for(sqlite_engine, "connect")
+        def _set_sqlite_pragma(dbapi_connection, _connection_record):
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.close()
+
+        return sqlite_engine
     return create_engine(
         url,
         pool_pre_ping=True,

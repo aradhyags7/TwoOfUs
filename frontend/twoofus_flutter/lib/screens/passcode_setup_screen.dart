@@ -33,11 +33,14 @@ class _PasscodeSetupScreenState extends State<PasscodeSetupScreen> {
   int step = 0;
   String errorMessage = "";
   bool isBiometricsAvailable = false;
+  bool _promptOpen = false;
+  bool _unlocked = false;
 
   @override
   void initState() {
     super.initState();
     if (widget.mode == PasscodeMode.unlock) {
+      SecurityService.isLocked = true;
       _checkAndTriggerBiometrics();
     }
   }
@@ -51,17 +54,25 @@ class _PasscodeSetupScreenState extends State<PasscodeSetupScreen> {
       });
     }
 
-    if (bioEnabled && bioSupported) {
+    if (mounted && bioEnabled && bioSupported) await _unlockWithBiometrics();
+  }
+
+  Future<void> _unlockWithBiometrics() async {
+    if (_promptOpen || _unlocked) return;
+    _promptOpen = true;
+    try {
       final authenticated = await SecurityService.authenticateWithBiometrics(
         reason: "Unlock TwoOfUs with Biometrics",
       );
-      if (authenticated && mounted) {
-        _handleUnlockSuccess();
-      }
+      if (authenticated && mounted) _handleUnlockSuccess();
+    } finally {
+      _promptOpen = false;
     }
   }
 
   void _handleUnlockSuccess() {
+    if (_unlocked) return;
+    _unlocked = true;
     SecurityService.isLocked = false;
     SecurityService.resetInactivityTimer();
     if (widget.onSuccess != null) {
@@ -110,12 +121,15 @@ class _PasscodeSetupScreenState extends State<PasscodeSetupScreen> {
       builder: (context, activeTheme, _) {
         final canGoBack = widget.mode != PasscodeMode.unlock && Navigator.canPop(context);
 
-        return Scaffold(
+        return PopScope(
+          canPop: widget.mode != PasscodeMode.unlock,
+          child: Scaffold(
           backgroundColor: activeTheme.bg,
           appBar: AppBar(
             backgroundColor: activeTheme.bg,
             elevation: 0,
             scrolledUnderElevation: 0,
+            automaticallyImplyLeading: false,
             leading: canGoBack
                 ? IconButton(
                     icon: Icon(Icons.arrow_back_ios_new_rounded, size: 20, color: activeTheme.textPrimary),
@@ -234,6 +248,7 @@ class _PasscodeSetupScreenState extends State<PasscodeSetupScreen> {
               ],
             ),
           ),
+          ),
         );
       },
     );
@@ -267,10 +282,7 @@ class _PasscodeSetupScreenState extends State<PasscodeSetupScreen> {
                   theme: theme,
                   onTap: () async {
                     HapticFeedback.lightImpact();
-                    final auth = await SecurityService.authenticateWithBiometrics();
-                    if (auth && mounted) {
-                      _handleUnlockSuccess();
-                    }
+                    await _unlockWithBiometrics();
                   },
                 )
               else

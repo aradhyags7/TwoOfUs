@@ -28,12 +28,17 @@ def verify_password(
         return False
 
 
-def decode_access_token(token: str):
+def decode_access_token(token: str, audience: str | None = None):
     try:
+        kwargs = {
+            "algorithms": [settings.ALGORITHM],
+        }
+        if audience:
+            kwargs["audience"] = audience
         payload = jwt.decode(
             token,
             settings.SECRET_KEY,
-            algorithms=[settings.ALGORITHM]
+            **kwargs,
         )
         return payload
     except JWTError as e:
@@ -41,17 +46,15 @@ def decode_access_token(token: str):
         return None
     
     
-def create_access_token(data: dict):
+def create_access_token(data: dict, expires_delta: timedelta | None = None):
 
     to_encode = data.copy()
 
-    expire = (
-        datetime.now(timezone.utc)
-        + timedelta(
-            minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES
-        )
-    )
+    now = datetime.now(timezone.utc)
+    delta = expires_delta if expires_delta is not None else timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
+    expire = now + delta
 
+    to_encode.setdefault("iat", int(now.timestamp()))
     to_encode.update({
         "exp": expire
     })

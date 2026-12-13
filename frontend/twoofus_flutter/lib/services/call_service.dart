@@ -28,6 +28,8 @@ class CallService {
   static Timer? _pollingTimer;
   static StreamSubscription<Map<String, dynamic>>? _signalingSub;
   static bool _isWatching = false;
+  static int _watchGeneration = 0;
+  static bool get isWatching => _isWatching;
   static final Set<int> _handledIncomingCallIds = <int>{};
 
   /// Returns true if this call_id has already been processed and is ringing or active
@@ -52,13 +54,27 @@ class CallService {
   static void startIncomingCallWatcher([BuildContext? context]) {
     if (_isWatching) return;
     _isWatching = true;
+    final generation = ++_watchGeneration;
+    bool current() => generation == _watchGeneration;
+    if (context != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) async {
+        if (!current() || !context.mounted) return;
+        try {
+          await CallNotificationService.instance.checkAndPromptFullScreenIntent(context);
+        } catch (error) {
+          if (kDebugMode) debugPrint('Call permission request failed: $error');
+        }
+      });
+    }
 
     // 1. Initialize native notification channels and response actions
     CallNotificationService.instance.initialize();
     CallNotificationService.instance.onNotificationAction = (action, callId) async {
+      if (!current()) return;
       if (action == 'decline') {
         CallSignalingClient.instance.sendReject(callId: callId, reason: 'declined');
         await ApiService.respondToCall(callId, 'rejected');
+        if (!current()) return;
         CallNotificationService.instance.cancelIncoming();
         CallSoundService.instance.playCallEnd();
         activeCallNotifier.value = null;
@@ -70,6 +86,7 @@ class CallService {
           final myId = await Session.getUserId();
           if (myId != null) {
             final activeData = await ApiService.getActiveCall(myId);
+            if (!current()) return;
             if (activeData != null) {
               session = CallSessionModel.fromJson(activeData);
               activeCallNotifier.value = session;
@@ -78,6 +95,7 @@ class CallService {
         }
         if (session != null && navigatorKey.currentState != null) {
           String partnerName = await Session.getCachedPartnerName() ?? "Partner";
+          if (!current()) return;
           navigatorKey.currentState?.push(
             MaterialPageRoute(
               builder: (_) => CallScreen(
@@ -112,6 +130,7 @@ class CallService {
 
         // Deduplicate incoming calls so one call never rings twice
         final isPersistentlyHandled = await CallNotificationService.isCallPersistentlyHandled(callId);
+        if (!current()) return;
         if (isCallAlreadyHandled(callId) || isPersistentlyHandled) {
           if (kDebugMode) {
             debugPrint("[CallService] Duplicate incoming_call ignored for call_id=$callId");
@@ -121,7 +140,6 @@ class CallService {
           return;
         }
         markCallHandled(callId);
-        await CallNotificationService.markCallPersistentlyHandled(callId);
 
         // If user is already on a call, reject as busy
         if (activeCallNotifier.value != null) {
@@ -161,6 +179,8 @@ class CallService {
           type == 'call_ended' ||
           type == 'call_rejected' ||
           type == 'call_busy') {
+        final active = activeCallNotifier.value;
+        if (active == null || active.id != msg['call_id']) return;
         CallNotificationService.instance.cancelIncoming();
         CallSoundService.instance.playCallEnd();
       }
@@ -170,6 +190,7 @@ class CallService {
     _pollingTimer?.cancel();
     _pollingTimer = Timer.periodic(const Duration(seconds: 4), (_) async {
       final myId = await Session.getUserId();
+      if (!current()) return;
       if (myId == null) {
         stopIncomingCallWatcher();
         return;
@@ -178,6 +199,7 @@ class CallService {
       if (activeCallNotifier.value != null) return;
 
       final data = await ApiService.getActiveCall(myId);
+      if (!current() || activeCallNotifier.value != null) return;
       if (data != null) {
         final session = CallSessionModel.fromJson(data);
         if (session.status == 'ringing' && session.receiverId == myId) {
@@ -197,6 +219,7 @@ class CallService {
               } catch (_) {}
             }
 
+            if (!current() || activeCallNotifier.value?.id != session.id) return;
             // Show native heads-up notification with Full-Screen Intent
             CallNotificationService.instance.showIncomingCallNotification(
               callId: session.id,
@@ -221,6 +244,13 @@ class CallService {
   }
 
   static void stopIncomingCallWatcher() {
+    _watchGeneration++;
+    _callTimer?.cancel();
+    _callTimer = null;
+    activeCallNotifier.value = null;
+    callDurationNotifier.value = 0;
+    CallSoundService.instance.dispose();
+    CallNotificationService.instance.onNotificationAction = null;
     _signalingSub?.cancel();
     _signalingSub = null;
     _pollingTimer?.cancel();

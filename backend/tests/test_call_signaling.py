@@ -30,12 +30,13 @@ def override_get_db():
     finally:
         db.close()
 
-app.dependency_overrides[get_db] = override_get_db
 client = TestClient(app)
 
 class CallSignalingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls._prev_overrides = dict(app.dependency_overrides)
+        app.dependency_overrides[get_db] = override_get_db
         Base.metadata.drop_all(bind=engine)
         Base.metadata.create_all(bind=engine)
 
@@ -44,7 +45,10 @@ class CallSignalingTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(cls._prev_overrides)
         Base.metadata.drop_all(bind=engine)
+        engine.dispose()
         if os.path.exists("test_call_signaling.db"):
             try:
                 os.remove("test_call_signaling.db")

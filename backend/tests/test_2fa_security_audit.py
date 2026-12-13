@@ -14,16 +14,55 @@ if backend_dir not in sys.path:
 if root_dir not in sys.path:
     sys.path.insert(0, root_dir)
 
+import tempfile
 from fastapi.testclient import TestClient
+from sqlalchemy.orm import sessionmaker
 from backend.app.main import app
 from backend.app.services.totp import generate_totp_code, generate_totp_secret
-from backend.app.core.database import SessionLocal
+from backend.app.core import database as core_database
+from backend.app.core import migrations as core_migrations
+from backend.app.core import rate_limiter as rl
 from backend.app.models.user import User
 from backend.app.core.security import create_access_token
 from datetime import datetime, timedelta, timezone
 
 client = TestClient(app)
 _test_run_id = uuid.uuid4().hex[:6]
+SessionLocal = core_database.SessionLocal
+
+
+@pytest.fixture(scope="module", autouse=True)
+def isolated_2fa_db():
+    global SessionLocal
+    prev_overrides = dict(app.dependency_overrides)
+    tmp_dir = tempfile.TemporaryDirectory(prefix="twoofus_2fa_test_")
+    db_path = os.path.join(tmp_dir.name, "2fa_test.db")
+    eng = core_database.build_engine(f"sqlite:///{db_path}")
+    core_database.Base.metadata.create_all(bind=eng)
+    core_migrations.run_versioned_migrations(eng)
+    TestSess = sessionmaker(autocommit=False, autoflush=False, bind=eng)
+    SessionLocal = TestSess
+
+    def _override():
+        db = TestSess()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[core_database.get_db] = _override
+    rl.rate_limit_login.limiter.reset()
+    rl.rate_limit_otp.limiter.reset()
+    try:
+        yield
+    finally:
+        rl.rate_limit_login.limiter.reset()
+        rl.rate_limit_otp.limiter.reset()
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(prev_overrides)
+        SessionLocal = core_database.SessionLocal
+        eng.dispose()
+        tmp_dir.cleanup()
 
 
 def create_user(username=None, email=None, password="Password123!"):

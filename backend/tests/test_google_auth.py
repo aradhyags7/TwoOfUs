@@ -11,14 +11,49 @@ if backend_dir not in sys.path:
 if root_dir not in sys.path:
     sys.path.insert(0, root_dir)
 
+import tempfile
 from fastapi.testclient import TestClient
+from sqlalchemy.orm import sessionmaker
 from backend.app.main import app, run_auto_migrations
-from backend.app.core.database import SessionLocal
+from backend.app.core import database as core_database
+from backend.app.core import rate_limiter as rl
 from backend.app.models.user import User
 
-run_auto_migrations()
 client = TestClient(app)
 _test_suffix = uuid.uuid4().hex[:6]
+SessionLocal = core_database.SessionLocal
+
+
+@pytest.fixture(scope="module", autouse=True)
+def isolated_google_db():
+    global SessionLocal
+    prev_overrides = dict(app.dependency_overrides)
+    tmp_dir = tempfile.TemporaryDirectory(prefix="twoofus_google_test_")
+    db_path = os.path.join(tmp_dir.name, "google_test.db")
+    eng = core_database.build_engine(f"sqlite:///{db_path}")
+    core_database.Base.metadata.create_all(bind=eng)
+    run_auto_migrations(eng)
+    TestSess = sessionmaker(autocommit=False, autoflush=False, bind=eng)
+    SessionLocal = TestSess
+
+    def _override():
+        db = TestSess()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    app.dependency_overrides[core_database.get_db] = _override
+    rl.rate_limit_login.limiter.reset()
+    try:
+        yield
+    finally:
+        rl.rate_limit_login.limiter.reset()
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(prev_overrides)
+        SessionLocal = core_database.SessionLocal
+        eng.dispose()
+        tmp_dir.cleanup()
 
 
 

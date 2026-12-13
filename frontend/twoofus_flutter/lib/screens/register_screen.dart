@@ -2,7 +2,6 @@ import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../services/api_service.dart';
-import '../services/call_service.dart';
 import '../services/google_auth_service.dart';
 import '../utils/app_feedback.dart';
 import '../utils/session.dart';
@@ -126,7 +125,6 @@ class _RegisterScreenState extends State<RegisterScreen> {
           username: result["username"],
           email: result["email"],
         );
-        CallService.startIncomingCallWatcher();
 
         if (!mounted) return;
         final pairStatus = await ApiService.getPairStatus(

@@ -2,10 +2,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../services/api_service.dart';
+import '../services/biometric_auth_service.dart';
+import '../services/google_auth_service.dart';
 import '../services/security_service.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_controller.dart';
 import '../utils/app_feedback.dart';
+import '../utils/session.dart';
 import '../widgets/design_system/design_system.dart';
 import '../widgets/passcode_lock_button.dart';
 import 'passcode_setup_screen.dart';
@@ -34,6 +37,11 @@ class _SecurityScreenState extends State<SecurityScreen> {
     "status": "Active",
     "detail": "Hardware KeyStore / Keychain active",
   };
+  BiometricCapabilities serverBioCaps = const BiometricCapabilities.unsupported();
+  LocalBiometricAccount? localBioAccount;
+  String localBioKeyStatus = "not_enrolled";
+  List<Map<String, dynamic>> serverBioCredentials = [];
+  bool isBioBusy = false;
   bool isLoading = true;
 
   @override
@@ -49,16 +57,29 @@ class _SecurityScreenState extends State<SecurityScreen> {
     final bioSupport = await SecurityService.isBiometricSupported();
     final autoLock = await SecurityService.getAutoLock();
     final storageInfo = await SecurityService.getEncryptedStorageStatus();
+    final bioCaps = await BiometricAuthService.getCapabilities();
+    final currentUserId = await Session.getUserId();
+    final localAcc = currentUserId != null
+        ? await BiometricAuthService.getEnrolledAccountForUser(currentUserId)
+        : null;
+    final keyStatus = currentUserId != null
+        ? await BiometricAuthService.getLocalEnrollmentStatus(currentUserId)
+        : "not_enrolled";
 
     bool twoFa = false;
     String method = "totp";
     int backupCount = 0;
+    List<Map<String, dynamic>> credentials = [];
     try {
       final twoFaStatus = await ApiService.get2FAStatus();
       if (twoFaStatus != null) {
         twoFa = twoFaStatus["is_2fa_enabled"] == true;
         method = twoFaStatus["two_factor_method"] ?? "totp";
         backupCount = (twoFaStatus["remaining_backup_codes"] ?? 0) as int;
+      }
+      final fetchedCreds = await ApiService.getBiometricCredentials();
+      if (fetchedCreds != null) {
+        credentials = fetchedCreds;
       }
     } catch (_) {}
 
@@ -72,8 +93,324 @@ class _SecurityScreenState extends State<SecurityScreen> {
         remainingBackupCodes = backupCount;
         autoLockDuration = autoLock;
         storageStatus = storageInfo;
+        serverBioCaps = bioCaps;
+        localBioAccount = localAcc;
+        localBioKeyStatus = keyStatus;
+        serverBioCredentials = credentials;
         isLoading = false;
       });
+    }
+  }
+
+  Future<String?> _promptReauthentication({required String actionLabel}) async {
+    final passCtrl = TextEditingController();
+    bool isSubmitting = false;
+    String? errorMsg;
+
+    return AppSheet.show<String>(
+      context: context,
+      builder: (sheetCtx) => StatefulBuilder(
+        builder: (ctx, setSheetState) => AppSheet(
+          title: "Confirm Identity",
+          subtitle: actionLabel,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (errorMsg != null) ...[
+                Text(
+                  errorMsg!,
+                  style: TextStyle(
+                    fontFamily: 'Inter',
+                    color: ctx.appTheme.danger,
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+                const SizedBox(height: 10),
+              ],
+              AppTextField(
+                controller: passCtrl,
+                isPassword: true,
+                label: "Account Password",
+                hintText: "Enter your password",
+                prefixIcon: const Icon(Icons.lock_outline_rounded, size: 18),
+              ),
+              const SizedBox(height: 14),
+              Row(
+                children: [
+                  Expanded(
+                    child: AppButton(
+                      text: "Cancel",
+                      variant: AppButtonVariant.secondary,
+                      onPressed: isSubmitting ? null : () => Navigator.pop(sheetCtx, null),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: AppButton(
+                      text: "Verify Password",
+                      isLoading: isSubmitting,
+                      onPressed: isSubmitting
+                          ? null
+                          : () async {
+                              final password = passCtrl.text;
+                              if (password.isEmpty) return;
+                              setSheetState(() {
+                                isSubmitting = true;
+                                errorMsg = null;
+                              });
+                              final res = await ApiService.reauthenticate(password: password);
+                              if (!ctx.mounted) return;
+                              if (res.containsKey('reauth_token')) {
+                                Navigator.pop(sheetCtx, res['reauth_token'].toString());
+                              } else {
+                                setSheetState(() {
+                                  isSubmitting = false;
+                                  errorMsg = res['error']?.toString() ?? 'Verification failed.';
+                                });
+                              }
+                            },
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              TextButton.icon(
+                onPressed: isSubmitting
+                    ? null
+                    : () async {
+                        setSheetState(() {
+                          isSubmitting = true;
+                          errorMsg = null;
+                        });
+                        final idToken = await GoogleAuthService.obtainGoogleIdTokenForReauth();
+                        if (idToken == null || idToken.isEmpty) {
+                          if (!ctx.mounted) return;
+                          setSheetState(() {
+                            isSubmitting = false;
+                            errorMsg = 'Google verification cancelled.';
+                          });
+                          return;
+                        }
+                        final res = await ApiService.reauthenticate(googleIdToken: idToken);
+                        if (!ctx.mounted) return;
+                        if (res.containsKey('reauth_token')) {
+                          Navigator.pop(sheetCtx, res['reauth_token'].toString());
+                        } else {
+                          setSheetState(() {
+                            isSubmitting = false;
+                            errorMsg = res['error']?.toString() ?? 'Google reauth failed.';
+                          });
+                        }
+                      },
+                icon: const Icon(Icons.g_mobiledata_rounded, size: 22),
+                label: const Text("Verify with Google Sign-In"),
+              ),
+              const SizedBox(height: 6),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _onEnrollBiometricDevice({String? reauthToken}) async {
+    if (isBioBusy) return;
+    HapticFeedback.selectionClick();
+    final userId = await Session.getUserId();
+    final email = await Session.getEmail() ?? "";
+    final username = await Session.getUsername() ?? "User";
+    if (userId == null) return;
+
+    setState(() => isBioBusy = true);
+    try {
+      final res = await BiometricAuthService.enrollCurrentDevice(
+        userId: userId,
+        email: email,
+        username: username,
+        reauthToken: reauthToken,
+      );
+      if (!mounted) return;
+
+      if (res.status == BiometricOutcomeStatus.reauthRequired && reauthToken == null) {
+        setState(() => isBioBusy = false);
+        final token = await _promptReauthentication(
+          actionLabel: "Verify identity to enroll hardware biometric sign-in",
+        );
+        if (token != null && mounted) {
+          await _onEnrollBiometricDevice(reauthToken: token);
+        }
+        return;
+      }
+
+      if (res.isSuccess) {
+        AppFeedback.showSuccess(
+          context,
+          "Hardware biometric sign-in enrolled on this device.",
+        );
+        await _loadSecuritySettings();
+      } else if (res.status != BiometricOutcomeStatus.cancelled) {
+        AppFeedback.showError(
+          context,
+          res.message ?? "Biometric enrollment failed.",
+        );
+      }
+    } finally {
+      if (mounted) setState(() => isBioBusy = false);
+    }
+  }
+
+  Future<void> _onRevokeSingleCredential(
+    Map<String, dynamic> cred, {
+    String? reauthToken,
+  }) async {
+    final credId = (cred['credential_id'] ?? '').toString();
+    if (credId.isEmpty) return;
+
+    if (reauthToken == null) {
+      final isCurrentDevice = localBioAccount?.credentialId == credId;
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dlgCtx) => AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+          title: const Text('Revoke Biometric Device?'),
+          content: Text(
+            'Revoking "${cred['device_name'] ?? 'Device'}" disables biometric sign-in for it and immediately invalidates any active sessions issued by that device.${isCurrentDevice ? ' This device’s local hardware key will also be removed.' : ''}',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dlgCtx, false),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(dlgCtx, true),
+              child: const Text('Revoke'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
+    }
+
+    setState(() => isBioBusy = true);
+    try {
+      final res = await ApiService.revokeBiometricCredential(
+        credentialId: credId,
+        reauthToken: reauthToken,
+      );
+      if (!mounted) return;
+
+      if (res['error_code'] == 'reauth_required' && reauthToken == null) {
+        setState(() => isBioBusy = false);
+        final token = await _promptReauthentication(
+          actionLabel: "Verify identity to revoke biometric device",
+        );
+        if (token != null && mounted) {
+          await _onRevokeSingleCredential(cred, reauthToken: token);
+        }
+        return;
+      }
+
+      if (res['success'] == true) {
+        if (localBioAccount?.credentialId == credId) {
+          await BiometricAuthService.forgetCredentialOnDevice(credId);
+        }
+        if (!mounted) return;
+        AppFeedback.showSuccess(
+          context,
+          "Biometric credential revoked and bound sessions ended.",
+        );
+        await _loadSecuritySettings();
+      } else {
+        AppFeedback.showError(
+          context,
+          res['error']?.toString() ?? 'Failed to revoke credential.',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => isBioBusy = false);
+    }
+  }
+
+  Future<void> _onRevokeAllCredentials({String? reauthToken}) async {
+    if (reauthToken == null) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (dlgCtx) => AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+          title: const Text('Revoke All Biometric Devices?'),
+          content: const Text(
+            'All biometric credentials across your devices will be permanently revoked, and any active sessions started with biometric sign-in will be immediately invalidated.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dlgCtx, false),
+              child: const Text('Cancel'),
+            ),
+            ElevatedButton(
+              onPressed: () => Navigator.pop(dlgCtx, true),
+              child: const Text('Revoke All'),
+            ),
+          ],
+        ),
+      );
+      if (confirmed != true || !mounted) return;
+    }
+
+    setState(() => isBioBusy = true);
+    try {
+      final res = await ApiService.revokeAllBiometricCredentials(
+        reauthToken: reauthToken,
+      );
+      if (!mounted) return;
+
+      if (res['error_code'] == 'reauth_required' && reauthToken == null) {
+        setState(() => isBioBusy = false);
+        final token = await _promptReauthentication(
+          actionLabel: "Verify identity to revoke all biometric devices",
+        );
+        if (token != null && mounted) {
+          await _onRevokeAllCredentials(reauthToken: token);
+        }
+        return;
+      }
+
+      if (res['success'] == true) {
+        final userId = await Session.getUserId();
+        if (userId != null) {
+          await BiometricAuthService.forgetAccountOnDevice(userId);
+        }
+        if (!mounted) return;
+        AppFeedback.showSuccess(
+          context,
+          "All biometric credentials revoked (${res['revoked_count'] ?? 0} devices).",
+        );
+        await _loadSecuritySettings();
+      } else {
+        AppFeedback.showError(
+          context,
+          res['error']?.toString() ?? 'Failed to revoke all credentials.',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => isBioBusy = false);
+    }
+  }
+
+  String _formatIsoDate(dynamic raw) {
+    if (raw == null) return 'Never';
+    final str = raw.toString();
+    if (str.isEmpty) return 'Never';
+    try {
+      final dt = DateTime.parse(str).toLocal();
+      final m = dt.month.toString().padLeft(2, '0');
+      final d = dt.day.toString().padLeft(2, '0');
+      final hh = dt.hour.toString().padLeft(2, '0');
+      final mm = dt.minute.toString().padLeft(2, '0');
+      return '${dt.year}-$m-$d $hh:$mm';
+    } catch (_) {
+      return str;
     }
   }
 
@@ -206,7 +543,7 @@ class _SecurityScreenState extends State<SecurityScreen> {
                               if (pass.isEmpty) return;
                               setDlgState(() => isDisabling = true);
                               final res = await ApiService.disable2FA(password: pass);
-                              if (!mounted) return;
+                              if (!mounted || !sheetCtx.mounted) return;
                               if (res != null && res["success"] == true) {
                                 Navigator.pop(sheetCtx);
                                 AppFeedback.showSuccess(context, "Two-Factor Authentication disabled");
@@ -485,6 +822,89 @@ class _SecurityScreenState extends State<SecurityScreen> {
                           ),
                           onTap: _onTap2FATile,
                         ),
+                      ],
+                    ),
+
+                    const SizedBox(height: 12),
+
+                    // Section 2B: Account Biometric Sign-In (Hardware-Backed ECDSA P-256)
+                    SectionGroup(
+                      title: "Biometric Sign-In",
+                      footer:
+                          "Uses non-exportable device hardware keys separately from local app lock. Revoking a credential immediately ends biometric sessions issued by that device.",
+                      children: [
+                        AppListTile(
+                          icon: Icons.fingerprint_rounded,
+                          title: "This Device Key",
+                          subtitle: !serverBioCaps.supported
+                              ? "Hardware biometrics unavailable (${serverBioCaps.status})"
+                              : (localBioKeyStatus == 'valid'
+                                  ? "Enrolled • Hardware ECDSA P-256 active"
+                                  : (localBioKeyStatus == 'invalidated'
+                                      ? "Invalidated by OS biometric change • Re-enroll required"
+                                      : "Not enrolled • Bind hardware key for sign-in")),
+                          trailing: isBioBusy
+                              ? const SizedBox(
+                                  width: 20,
+                                  height: 20,
+                                  child: CircularProgressIndicator(strokeWidth: 2),
+                                )
+                              : TextButton(
+                                  onPressed: !serverBioCaps.supported
+                                      ? null
+                                      : () => _onEnrollBiometricDevice(),
+                                  child: Text(
+                                    localBioKeyStatus == 'valid' ? "Re-enroll" : "Enroll",
+                                    style: TextStyle(
+                                      fontFamily: 'Inter',
+                                      fontWeight: FontWeight.w600,
+                                      color: serverBioCaps.supported
+                                          ? activeTheme.accentFill
+                                          : activeTheme.textSecondary,
+                                    ),
+                                  ),
+                                ),
+                          onTap: !serverBioCaps.supported || isBioBusy
+                              ? null
+                              : () => _onEnrollBiometricDevice(),
+                        ),
+                        for (final cred in serverBioCredentials)
+                          AppListTile(
+                            icon: cred['platform'] == 'ios'
+                                ? Icons.phone_iphone_rounded
+                                : Icons.smartphone_rounded,
+                            title:
+                                "${cred['device_name'] ?? 'Device'}${localBioAccount?.credentialId == cred['credential_id'] ? ' (This device)' : ''}",
+                            subtitle:
+                                "Status: ${cred['is_active'] == true ? 'Active' : 'Revoked'} • Enrolled: ${_formatIsoDate(cred['created_at'])}\nLast signed in: ${_formatIsoDate(cred['last_used_at'])}",
+                            trailing: cred['is_active'] == true
+                                ? TextButton(
+                                    onPressed: isBioBusy
+                                        ? null
+                                        : () => _onRevokeSingleCredential(cred),
+                                    child: Text(
+                                      "Revoke",
+                                      style: TextStyle(
+                                        fontFamily: 'Inter',
+                                        fontWeight: FontWeight.w600,
+                                        color: activeTheme.danger,
+                                      ),
+                                    ),
+                                  )
+                                : Icon(
+                                    Icons.block_rounded,
+                                    size: 18,
+                                    color: activeTheme.textSecondary,
+                                  ),
+                          ),
+                        if (serverBioCredentials.any((c) => c['is_active'] == true))
+                          AppListTile(
+                            icon: Icons.delete_sweep_rounded,
+                            title: "Revoke All Biometric Credentials",
+                            subtitle: "Immediately blocks all devices & biometric sessions",
+                            isDestructive: true,
+                            onTap: isBioBusy ? null : () => _onRevokeAllCredentials(),
+                          ),
                       ],
                     ),
 

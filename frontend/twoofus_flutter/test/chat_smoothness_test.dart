@@ -25,6 +25,54 @@ Map<String, dynamic> message(int id, String body) => {
 };
 
 void main() {
+  testWidgets('Local deletion survives reopening and failed shared deletion keeps the message', (tester) async {
+    SharedPreferences.setMockInitialValues({'user_id': 1});
+    FlutterSecureStorage.setMockInitialValues({});
+    E2EEService.resetCachesForTesting();
+    final deletes = <String>[];
+    Future<void> openChat() async {
+      await tester.pumpWidget(MaterialApp(
+        theme: ThemeController.buildThemeData(AppTheme.defaultTheme),
+        home: const ChatScreen(partnerId: 2, partnerName: 'Bob'),
+      ));
+      await tester.pumpAndSettle();
+    }
+
+    await http.runWithClient(() async {
+      await openChat();
+      await tester.longPress(find.text('Local only'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Delete for me'));
+      await tester.pumpAndSettle();
+      expect(deletes, isEmpty);
+      await tester.pumpWidget(const SizedBox());
+      await openChat();
+      expect(find.text('Local only'), findsNothing);
+      await tester.longPress(find.text('Keep on failure'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Delete for everyone'));
+      await tester.pumpAndSettle();
+      expect(deletes, ['/messages/2']);
+      expect(find.text('Keep on failure'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+      CallService.stopIncomingCallWatcher();
+      E2EEService.resetCachesForTesting();
+      await tester.pump();
+    }, () => MockClient((request) async {
+      if (request.method == 'DELETE') {
+        deletes.add(request.url.path);
+        return http.Response('', 503);
+      }
+      final data = switch (request.url.path) {
+        '/messages/1/2' => [message(1, 'Local only'), message(2, 'Keep on failure')],
+        '/call/history/2' => [],
+        '/pair-status/1' => {'connected': true},
+        _ => <String, dynamic>{},
+      };
+      return http.Response(jsonEncode(data), 200);
+    }));
+  });
+
   testWidgets(
     'A chat photo keeps its preview size while loading and on error',
     (tester) async {

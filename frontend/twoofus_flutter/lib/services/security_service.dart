@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:local_auth/local_auth.dart';
 import '../main.dart';
+import '../utils/session.dart';
 import '../screens/passcode_setup_screen.dart';
 
 class SecurityService {
@@ -162,7 +163,7 @@ class SecurityService {
   static Future<void> lockApp(BuildContext context) async {
     if (isLocked) return;
     final codeExists = await hasPasscode();
-    if (!codeExists) return;
+    if (!codeExists || isLocked || !await Session.isLoggedIn()) return;
 
     final targetContext = navigatorKey.currentContext ?? context;
     if (!targetContext.mounted) return;

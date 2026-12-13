@@ -62,24 +62,6 @@ class CallNotificationService {
       return;
     }
 
-    // Request notification permission via Android plugin
-    try {
-      final androidPlugin = _notificationsPlugin
-          .resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
-      if (androidPlugin != null) {
-        await androidPlugin.requestNotificationsPermission();
-        await androidPlugin.requestFullScreenIntentPermission();
-      }
-    } catch (e) {
-      if (kDebugMode) print("[CallNotificationService] Notification permission check error: $e");
-    }
-
-    // Request Android 13+ POST_NOTIFICATIONS permission
-    try {
-      await Permission.notification.request();
-    } catch (e) {
-      if (kDebugMode) print("[CallNotificationService] Notification permission request error: $e");
-    }
   }
 
   static const String _kHandledCallIdsKey = 'fcm_handled_call_ids';
@@ -306,10 +288,11 @@ class CallNotificationService {
 
     final prefs = await SharedPreferences.getInstance();
     final hasPrompted = prefs.getBool('prompted_full_screen_intent') ?? false;
-    if (hasPrompted) return;
+    if (hasPrompted || !context.mounted) return;
 
     // Check if notification permission is granted
     final status = await Permission.notification.status;
+    if (!context.mounted) return;
     if (!status.isGranted) {
       final req = await Permission.notification.request();
       if (!req.isGranted) {
@@ -324,7 +307,12 @@ class CallNotificationService {
     final androidPlugin = _notificationsPlugin
         .resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>();
     if (androidPlugin != null) {
-      await androidPlugin.requestFullScreenIntentPermission();
+      if (!context.mounted) return;
+      final granted = await androidPlugin.requestFullScreenIntentPermission();
+      if (granted == true) {
+        await prefs.setBool('prompted_full_screen_intent', true);
+        return;
+      }
     }
 
     if (context.mounted) {

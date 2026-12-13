@@ -39,6 +39,7 @@ client = TestClient(app)
 class DiaryMemoriesUnitTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls._prev_overrides = dict(app.dependency_overrides)
         app.dependency_overrides[get_db] = override_get_db
         Base.metadata.drop_all(bind=engine)
         Base.metadata.create_all(bind=engine)
@@ -92,15 +93,6 @@ class DiaryMemoriesUnitTests(unittest.TestCase):
 
     def setUp(self):
         app.dependency_overrides[get_db] = override_get_db
-
-    @classmethod
-    def tearDownClass(cls):
-        Base.metadata.drop_all(bind=engine)
-        if os.path.exists("./test_diary_memories.db"):
-            try:
-                os.remove("./test_diary_memories.db")
-            except Exception:
-                pass
 
     def test_01_create_text_diary_entry(self):
         # Alice posts an end-to-end encrypted diary entry on 2026-08-20
@@ -357,7 +349,9 @@ class DiaryMemoriesUnitTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         app.dependency_overrides.clear()
+        app.dependency_overrides.update(cls._prev_overrides)
         Base.metadata.drop_all(bind=engine)
+        engine.dispose()
         if os.path.exists("./test_diary_memories.db"):
             try:
                 os.remove("./test_diary_memories.db")

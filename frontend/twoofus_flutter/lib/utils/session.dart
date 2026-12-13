@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -101,6 +102,38 @@ class Session {
     return token != null && token.isNotEmpty && userId != null;
   }
 
+  /// Decodes JWT `exp` claim locally (does not verify signature — server always
+  /// enforces cryptographic verification) so expired tokens are promptly cleared.
+  static bool isTokenExpired(String token, {DateTime? now}) {
+    try {
+      final parts = token.split('.');
+      if (parts.length != 3) return true;
+      final normalized = base64Url.normalize(parts[1]);
+      final payloadJson = utf8.decode(base64Url.decode(normalized));
+      final payload = jsonDecode(payloadJson);
+      if (payload is! Map || payload['exp'] is! num) return true;
+      final expSeconds = (payload['exp'] as num).toInt();
+      final currentSeconds =
+          (now ?? DateTime.now().toUtc()).millisecondsSinceEpoch ~/ 1000;
+      return currentSeconds >= expSeconds;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  static Future<bool> hasValidSession({DateTime? now}) async {
+    final token = await getToken();
+    final userId = await getUserId();
+    if (token == null || token.isEmpty || userId == null) {
+      return false;
+    }
+    if (isTokenExpired(token, now: now)) {
+      await expireSession();
+      return false;
+    }
+    return true;
+  }
+
   // ── Writers ───────────────────────────────────────────────────────────────
 
   static Future<void> saveLogin({
@@ -163,6 +196,11 @@ class Session {
     await prefs.remove(_kCachedPartnerId);
     await prefs.remove(_kCachedPartnerName);
   }
+
+  /// Clears the active session JWT and session metadata.
+  /// Intentionally preserves device biometric enrollments so users can sign
+  /// back in with biometrics after normal logout or JWT expiration.
+  static Future<void> expireSession() => logout();
 
   static Future<void> clear() => logout();
 }

@@ -1,9 +1,10 @@
 import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:local_auth/local_auth.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../services/api_service.dart';
-import '../services/call_service.dart';
+import '../services/biometric_auth_service.dart';
+import 'login_verification_screen.dart';
 import '../services/google_auth_service.dart';
 import '../theme/theme_controller.dart';
 import '../utils/app_feedback.dart';
@@ -27,14 +28,40 @@ class _LoginScreenState extends State<LoginScreen> {
 
   bool isLoading = false;
   bool isGoogleLoading = false;
+  bool isBiometricLoading = false;
+  bool get _authBusy => isLoading || isGoogleLoading || isBiometricLoading;
   bool _isPasswordVisible = false;
   String? _errorMessage;
+
+  List<LocalBiometricAccount> _enrolledAccounts = [];
+  bool _hardwareBioSupported = false;
+  bool _biometricsLoaded = false;
 
   @override
   void initState() {
     super.initState();
     emailController.addListener(_onTextChanged);
     passwordController.addListener(_onTextChanged);
+    _loadBiometricState();
+  }
+
+  Future<void> _loadBiometricState() async {
+    final caps = await BiometricAuthService.getCapabilities();
+    final accounts = await BiometricAuthService.listEnrolledAccounts();
+    final validAccounts = <LocalBiometricAccount>[];
+    for (final acc in accounts) {
+      final status = await BiometricAuthService.driver.getKeyStatus(acc.alias);
+      if (status == 'valid') {
+        validAccounts.add(acc);
+      }
+    }
+    if (mounted) {
+      setState(() {
+        _hardwareBioSupported = caps.supported;
+        _enrolledAccounts = validAccounts;
+        _biometricsLoaded = true;
+      });
+    }
   }
 
   void _onTextChanged() {
@@ -50,7 +77,10 @@ class _LoginScreenState extends State<LoginScreen> {
     super.dispose();
   }
 
-  Future<void> _handleSuccessfulAuth(Map<String, dynamic> authData) async {
+  Future<void> _handleSuccessfulAuth(
+    Map<String, dynamic> authData, {
+    bool viaBiometric = false,
+  }) async {
     await Session.saveLogin(
       token: authData["access_token"],
       userId: authData["user_id"],
@@ -58,7 +88,10 @@ class _LoginScreenState extends State<LoginScreen> {
       email: authData["email"],
     );
 
-    CallService.startIncomingCallWatcher();
+    if (!viaBiometric && mounted) {
+      await _maybeOfferBiometricEnrollment(authData);
+    }
+
 
     if (!mounted) return;
 
@@ -95,7 +128,89 @@ class _LoginScreenState extends State<LoginScreen> {
     }
   }
 
+  Future<void> _maybeOfferBiometricEnrollment(
+    Map<String, dynamic> authData,
+  ) async {
+    final userId = (authData['user_id'] as num?)?.toInt();
+    if (userId == null) return;
+    final caps = await BiometricAuthService.getCapabilities();
+    if (!caps.supported) return;
+    final status = await BiometricAuthService.getLocalEnrollmentStatus(userId);
+    final prefs = await SharedPreferences.getInstance();
+    if (prefs.getBool('twoofus_bio_prompt_dismissed_$userId') == true) return;
+    final credentials = await ApiService.getBiometricCredentials(token: authData['access_token']);
+    if (credentials == null) return;
+    if (status == 'valid') {
+      final local = await BiometricAuthService.getEnrolledAccountForUser(userId);
+      if (credentials.any((item) => item['credential_id'] == local?.credentialId && item['is_active'] == true)) return;
+    }
+    if (!mounted) return;
+
+    final choice = await showDialog<String>(
+      context: context,
+      barrierDismissible: true,
+      builder: (dlgCtx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: const Row(
+          children: [
+            Icon(Icons.fingerprint_rounded, color: Color(0xFF2B2723)),
+            SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                'Enable Biometric Sign-In?',
+                style: TextStyle(
+                  fontFamily: 'Inter',
+                  fontSize: 17,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+          ],
+        ),
+        content: const Text(
+          'Bind a hardware-backed biometric key on this device so you can sign back in after logout or session expiration without entering your password.',
+          style: TextStyle(fontFamily: 'Inter', fontSize: 13.5, height: 1.4),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dlgCtx, 'never'),
+            child: const Text('Not Now'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(dlgCtx, 'enable'),
+            child: const Text('Enable'),
+          ),
+        ],
+      ),
+    );
+
+    if (choice == 'never') {
+      await prefs.setBool('twoofus_bio_prompt_dismissed_$userId', true);
+      return;
+    }
+    if (choice != 'enable' || !mounted) return;
+
+    final enrollRes = await BiometricAuthService.enrollCurrentDevice(
+      userId: userId,
+      email: (authData['email'] ?? '').toString(),
+      username: (authData['username'] ?? 'User').toString(),
+    );
+    if (!mounted) return;
+    if (enrollRes.isSuccess) {
+      AppFeedback.showSuccess(
+        context,
+        'Hardware biometric sign-in enabled on this device.',
+      );
+    } else if (enrollRes.status != BiometricOutcomeStatus.cancelled) {
+      AppFeedback.showInfo(
+        context,
+        enrollRes.message ?? 'Could not enable biometric sign-in right now.',
+      );
+    }
+  }
+
   Future<void> _handleGoogleSignIn() async {
+    if (_authBusy) return;
     HapticFeedback.lightImpact();
     setState(() {
       isGoogleLoading = true;
@@ -111,7 +226,7 @@ class _LoginScreenState extends State<LoginScreen> {
       }
 
       if (result.containsKey("requires_2fa") && result["requires_2fa"] == true) {
-        _show2FALoginSheet(result["temp_token"]);
+        await _verifyLogin(result["temp_token"]);
       } else if (result.containsKey("access_token")) {
         await _handleSuccessfulAuth(result);
       } else if (result.containsKey("error")) {
@@ -129,162 +244,20 @@ class _LoginScreenState extends State<LoginScreen> {
     }
   }
 
-  void _show2FALoginSheet(String tempToken) {
-
-    final codeCtrl = TextEditingController();
-    bool isVerifying = false;
-    bool isSendingEmail = false;
-    String? errorText;
-    String? successText;
-    int emailCooldown = 0;
-
-    AppSheet.show(
-      context: context,
-      builder: (sheetCtx) => StatefulBuilder(
-        builder: (ctx, setSheetState) {
-          final theme = context.appTheme;
-
-          return Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Row(
-                children: [
-                  Container(
-                    width: 40,
-                    height: 40,
-                    decoration: BoxDecoration(
-                      color: theme.surface,
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(color: theme.border, width: 1),
-                    ),
-                    child: Icon(
-                      Icons.shield_outlined,
-                      color: theme.isDark ? theme.accentBright : theme.accentFill,
-                      size: 20,
-                    ),
-                  ),
-                  const SizedBox(width: 12),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          "Two-Factor Authentication",
-                          style: TextStyle(
-                            fontFamily: 'Inter',
-                            fontSize: 16,
-                            fontWeight: FontWeight.w600,
-                            color: theme.textPrimary,
-                          ),
-                        ),
-                        Text(
-                          "Enter the code from your authenticator app",
-                          style: TextStyle(
-                            fontFamily: 'Inter',
-                            fontSize: 12,
-                            color: theme.textSecondary,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 20),
-              AppTextField(
-                controller: codeCtrl,
-                hintText: "6-digit verification code",
-                keyboardType: TextInputType.number,
-                autofocus: true,
-                errorText: errorText,
-              ),
-              if (successText != null) ...[
-                const SizedBox(height: 8),
-                Text(
-                  successText!,
-                  style: TextStyle(fontFamily: 'Inter', color: theme.success, fontSize: 12),
-                ),
-              ],
-              const SizedBox(height: 16),
-              AppButton(
-                text: "Verify & Continue",
-                isLoading: isVerifying,
-                isFullWidth: true,
-                onPressed: () async {
-                  final code = codeCtrl.text.trim();
-                  if (code.isEmpty) return;
-                  setSheetState(() {
-                    isVerifying = true;
-                    errorText = null;
-                  });
-
-                  final verifyRes = await ApiService.verify2FALogin(
-                    tempToken: tempToken,
-                    code: code,
-                  );
-
-                  if (!mounted) return;
-
-                  if (verifyRes != null && verifyRes.containsKey("access_token")) {
-                    Navigator.pop(sheetCtx);
-                    await _handleSuccessfulAuth(verifyRes);
-                  } else {
-                    setSheetState(() {
-                      isVerifying = false;
-                      errorText = verifyRes?["error"] ?? "Invalid code. Try again.";
-                    });
-                  }
-                },
-              ),
-              const SizedBox(height: 10),
-              TextButton.icon(
-                onPressed: (isSendingEmail || emailCooldown > 0)
-                    ? null
-                    : () async {
-                        setSheetState(() {
-                          isSendingEmail = true;
-                          errorText = null;
-                        });
-                        final res = await ApiService.send2FAEmailCode(tempToken: tempToken);
-                        setSheetState(() => isSendingEmail = false);
-                        if (res != null && !res.containsKey("error")) {
-                          setSheetState(() {
-                            emailCooldown = 60;
-                            successText = "Verification code sent to ${res['email'] ?? 'your email'}.";
-                          });
-                        } else {
-                          setSheetState(() {
-                            errorText = res?["error"] ?? "Failed to send email code.";
-                          });
-                        }
-                      },
-                icon: isSendingEmail
-                    ? const SizedBox(
-                        width: 14,
-                        height: 14,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : Icon(Icons.mail_outline_rounded, size: 16, color: theme.textSecondary),
-                label: Text(
-                  emailCooldown > 0
-                      ? "Resend email code in ${emailCooldown}s"
-                      : "Send verification code via email",
-                  style: TextStyle(
-                    fontFamily: 'Inter',
-                    color: theme.textSecondary,
-                    fontSize: 12,
-                  ),
-                ),
-              ),
-            ],
-          );
-        },
+  Future<void> _verifyLogin(String tempToken, {bool viaBiometric = false}) async {
+    FocusScope.of(context).unfocus();
+    final result = await Navigator.of(context).push<Map<String, dynamic>>(
+      MaterialPageRoute(
+        builder: (_) => LoginVerificationScreen(tempToken: tempToken),
       ),
     );
+    if (mounted && result != null) {
+      await _handleSuccessfulAuth(result, viaBiometric: viaBiometric);
+    }
   }
 
   Future<void> login() async {
+    if (_authBusy) return;
     HapticFeedback.lightImpact();
     setState(() => isLoading = true);
     try {
@@ -297,7 +270,7 @@ class _LoginScreenState extends State<LoginScreen> {
 
       if (result != null && result["requires_2fa"] == true) {
         final tempToken = result["temp_token"] as String;
-        _show2FALoginSheet(tempToken);
+        await _verifyLogin(tempToken);
       } else if (result != null && result.containsKey("access_token")) {
         await _handleSuccessfulAuth(result);
       } else {
@@ -326,43 +299,160 @@ class _LoginScreenState extends State<LoginScreen> {
 
   Future<void> _handleBiometricAuth() async {
     HapticFeedback.lightImpact();
-    final localAuth = LocalAuthentication();
-    try {
-      final canCheck = await localAuth.canCheckBiometrics;
-      final isSupported = await localAuth.isDeviceSupported();
-      if (!canCheck && !isSupported) {
-        if (!mounted) return;
-        AppFeedback.showInfo(context, "Biometrics are not configured or available on this device.");
-        return;
-      }
+    if (_authBusy) return;
 
-      final authenticated = await localAuth.authenticate(
-        localizedReason: 'Scan biometrics to sign in to TwoOfUs',
-        options: const AuthenticationOptions(
-          stickyAuth: true,
-          biometricOnly: true,
-        ),
+    if (!_hardwareBioSupported) {
+      if (!mounted) return;
+      AppFeedback.showInfo(
+        context,
+        "Strong hardware biometrics are unavailable or not configured on this device. Use your password or Google Sign-In.",
       );
+      return;
+    }
 
-      if (authenticated && mounted) {
-        final token = await Session.getToken();
-        final userId = await Session.getUserId();
-        if (token != null && token.isNotEmpty && userId != null) {
-          await _handleSuccessfulAuth({
-            "access_token": token,
-            "user_id": userId,
-            "username": await Session.getUsername() ?? "User",
-            "email": await Session.getEmail() ?? "",
-          });
-        } else {
-          if (!mounted) return;
-          AppFeedback.showInfo(context, "Please sign in with password first to enable biometric quick access.");
-        }
+    if (_enrolledAccounts.isEmpty) {
+      if (!mounted) return;
+      AppFeedback.showInfo(
+        context,
+        "No enrolled biometric account on this device. Sign in with your password or Google first.",
+      );
+      return;
+    }
+
+    LocalBiometricAccount? selected;
+    if (_enrolledAccounts.length == 1) {
+      selected = _enrolledAccounts.first;
+    } else {
+      selected = await _showAccountSelectorSheet();
+    }
+    if (selected == null || !mounted) return;
+
+    await _signInWithSelectedBiometricAccount(selected);
+  }
+
+  Future<LocalBiometricAccount?> _showAccountSelectorSheet() async {
+    final theme = context.appTheme;
+    return AppSheet.show<LocalBiometricAccount>(
+      context: context,
+      builder: (sheetCtx) => AppSheet(
+        title: "Choose Biometric Account",
+        subtitle: "Each account uses an isolated hardware key on this device",
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (final acc in _enrolledAccounts)
+              AppListTile(
+                icon: Icons.fingerprint_rounded,
+                title: acc.username.isNotEmpty ? acc.username : acc.email,
+                subtitle: acc.email,
+                trailing: IconButton(
+                  tooltip: 'Forget account on this device',
+                  icon: Icon(Icons.delete_outline_rounded, color: theme.danger, size: 20),
+                  onPressed: () async {
+                    Navigator.pop(sheetCtx);
+                    await _confirmForgetAccount(acc);
+                  },
+                ),
+                onTap: () => Navigator.pop(sheetCtx, acc),
+              ),
+            const SizedBox(height: 8),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _confirmForgetAccount(LocalBiometricAccount acc) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dlgCtx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+        title: const Text('Forget Account on This Device?'),
+        content: Text(
+          'Removes the local hardware biometric key for ${acc.email.isNotEmpty ? acc.email : acc.username} from this device. You can still sign in with password or Google.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dlgCtx, false),
+            child: const Text('Cancel'),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(dlgCtx, true),
+            child: const Text('Forget Account'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    await BiometricAuthService.forgetAccountOnDevice(acc.userId);
+    await _loadBiometricState();
+    if (!mounted) return;
+    AppFeedback.showInfo(context, 'Biometric credential removed from this device.');
+  }
+
+  Future<void> _signInWithSelectedBiometricAccount(LocalBiometricAccount account) async {
+    setState(() {
+      isBiometricLoading = true;
+      _errorMessage = null;
+    });
+
+    try {
+      final result = await BiometricAuthService.signInWithAccount(account);
+      if (!mounted) return;
+
+      switch (result.status) {
+        case BiometricOutcomeStatus.success:
+          await _handleSuccessfulAuth(result.authData!, viaBiometric: true);
+          break;
+        case BiometricOutcomeStatus.requires2fa:
+          final tempToken = result.authData?['temp_token']?.toString() ?? '';
+          if (tempToken.isEmpty) {
+            AppFeedback.showError(context, 'Missing 2FA verification token.');
+            return;
+          }
+          await _verifyLogin(tempToken, viaBiometric: true);
+          break;
+        case BiometricOutcomeStatus.cancelled:
+          AppFeedback.showInfo(
+            context,
+            result.message ?? 'Biometric verification cancelled.',
+          );
+          break;
+        case BiometricOutcomeStatus.lockout:
+        case BiometricOutcomeStatus.lockoutPermanent:
+        case BiometricOutcomeStatus.unsupportedHardware:
+        case BiometricOutcomeStatus.failed:
+          AppFeedback.showError(
+            context,
+            result.message ?? 'Biometric sign-in failed. Try password or Google Sign-In.',
+          );
+          break;
+        case BiometricOutcomeStatus.networkError:
+          // Keep local enrollment intact across transient connectivity errors.
+          AppFeedback.showError(
+            context,
+            result.message ?? 'Network unavailable. Your biometric setup was preserved.',
+          );
+          break;
+        case BiometricOutcomeStatus.keyInvalidated:
+        case BiometricOutcomeStatus.credentialRevoked:
+          setState(() => _errorMessage = result.message);
+          AppFeedback.showError(
+            context,
+            result.message ?? 'Biometric credential is no longer valid.',
+          );
+          await _loadBiometricState();
+          break;
+        case BiometricOutcomeStatus.reauthRequired:
+          AppFeedback.showError(context, result.message ?? 'Authentication required.');
+          break;
       }
-    } catch (e) {
+    } catch (_) {
       if (mounted) {
-        AppFeedback.showError(context, "Biometric authentication failed: $e");
+        AppFeedback.showError(context, 'Fingerprint sign-in could not finish. Try again or use your password.');
       }
+    } finally {
+      if (mounted) setState(() => isBiometricLoading = false);
     }
   }
 
@@ -372,16 +462,7 @@ class _LoginScreenState extends State<LoginScreen> {
       backgroundColor: const Color(0xFFF7F2EB),
       body: Stack(
         children: [
-          // Background scenic mountain landscape with soft golden curves
-          Positioned.fill(
-            child: Image.asset(
-              'assets/images/login_bg.png',
-              fit: BoxFit.cover,
-              errorBuilder: (context, error, stackTrace) => const ColoredBox(
-                color: Color(0xFFF7F2EB),
-              ),
-            ),
-          ),
+          const Positioned.fill(child: LoginBackground()),
 
           // Main scrollable content
           SafeArea(
@@ -853,49 +934,91 @@ class _LoginScreenState extends State<LoginScreen> {
                                 ),
                                 const SizedBox(height: 12),
 
-                                // Sign in with Biometrics
-
-                                GestureDetector(
-                                  onTap: _handleBiometricAuth,
-                                  child: Container(
-                                    height: 48,
-                                    padding: const EdgeInsets.symmetric(horizontal: 14),
-                                    decoration: BoxDecoration(
-                                      color: const Color(0xFFFBF8F4),
-                                      borderRadius: BorderRadius.circular(24),
-                                      border: Border.all(
-                                        color: const Color(0xFFE5DDD2),
-                                        width: 1.2,
-                                      ),
-                                    ),
-                                    child: const Row(
-                                      mainAxisAlignment: MainAxisAlignment.center,
-                                      mainAxisSize: MainAxisSize.min,
-                                      children: [
-                                        Icon(
-                                          Icons.fingerprint_rounded,
-                                          size: 20,
-                                          color: Color(0xFF4A443D),
-                                        ),
-                                        SizedBox(width: 8),
-                                        Flexible(
-                                          child: Text(
-                                            "Sign in with Biometrics",
-                                            overflow: TextOverflow.ellipsis,
-                                            maxLines: 1,
-                                            style: TextStyle(
-                                              fontFamily: 'Inter',
-                                              fontSize: 13.5,
-                                              fontWeight: FontWeight.w600,
-                                              color: Color(0xFF2B2723),
-                                            ),
+                                // Sign in with Biometrics (only active when valid local credential & strong hardware exist)
+                                if (_biometricsLoaded && _enrolledAccounts.isNotEmpty) ...[
+                                  Opacity(
+                                    opacity: _hardwareBioSupported ? 1.0 : 0.55,
+                                    child: GestureDetector(
+                                      onTap: isBiometricLoading ? null : _handleBiometricAuth,
+                                      child: Container(
+                                        height: 48,
+                                        padding: const EdgeInsets.symmetric(horizontal: 14),
+                                        decoration: BoxDecoration(
+                                          color: const Color(0xFFFBF8F4),
+                                          borderRadius: BorderRadius.circular(24),
+                                          border: Border.all(
+                                            color: const Color(0xFFE5DDD2),
+                                            width: 1.2,
                                           ),
                                         ),
-                                      ],
+                                        child: isBiometricLoading
+                                            ? const Center(
+                                                child: SizedBox(
+                                                  width: 18,
+                                                  height: 18,
+                                                  child: CircularProgressIndicator(
+                                                    strokeWidth: 2,
+                                                    color: Color(0xFF4A443D),
+                                                  ),
+                                                ),
+                                              )
+                                            : Row(
+                                                mainAxisAlignment: MainAxisAlignment.center,
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  const Icon(
+                                                    Icons.fingerprint_rounded,
+                                                    size: 20,
+                                                    color: Color(0xFF4A443D),
+                                                  ),
+                                                  const SizedBox(width: 8),
+                                                  Flexible(
+                                                    child: Text(
+                                                      _enrolledAccounts.length == 1
+                                                          ? "Sign in with Biometrics (${_enrolledAccounts.first.username.isNotEmpty ? _enrolledAccounts.first.username : _enrolledAccounts.first.email})"
+                                                          : "Sign in with Biometrics (${_enrolledAccounts.length} accounts)",
+                                                      overflow: TextOverflow.ellipsis,
+                                                      maxLines: 1,
+                                                      style: const TextStyle(
+                                                        fontFamily: 'Inter',
+                                                        fontSize: 13.5,
+                                                        fontWeight: FontWeight.w600,
+                                                        color: Color(0xFF2B2723),
+                                                      ),
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
+                                      ),
                                     ),
                                   ),
-                                ),
-                                const SizedBox(height: 20),
+                                  const SizedBox(height: 6),
+                                  if (_enrolledAccounts.length == 1)
+                                    Align(
+                                      alignment: Alignment.center,
+                                      child: TextButton(
+                                        onPressed: () =>
+                                            _confirmForgetAccount(_enrolledAccounts.first),
+                                        style: TextButton.styleFrom(
+                                          padding: const EdgeInsets.symmetric(
+                                              horizontal: 10, vertical: 2),
+                                          minimumSize: Size.zero,
+                                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                                        ),
+                                        child: const Text(
+                                          "Forget this account on device",
+                                          style: TextStyle(
+                                            fontFamily: 'Inter',
+                                            fontSize: 11.5,
+                                            color: Color(0xFF6B6258),
+                                            decoration: TextDecoration.underline,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  const SizedBox(height: 12),
+                                ] else
+                                  const SizedBox(height: 8),
 
                                 // Create Account Row
                                 Wrap(

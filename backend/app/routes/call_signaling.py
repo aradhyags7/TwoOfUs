@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -9,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSock
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 
+from ..core.auth_deps import validate_session_claims
 from ..core.database import get_db
 from ..core.security import decode_access_token
 from ..models import DevicePushToken, User
@@ -21,40 +23,70 @@ from ..services.signaling_manager import secure_call_manager
 router = APIRouter(tags=["Call Signaling"])
 bearer_security = HTTPBearer(auto_error=False)
 
-def get_current_user_id_from_token(token: str) -> int:
-    """Helper to validate JWT token and extract user_id."""
+def get_current_user_claims_from_token(token: str, db: Optional[Session] = None) -> dict:
+    """Validate JWT token, reject non-session tokens, and enforce revocation when db is provided."""
     payload = decode_access_token(token)
     if not payload or "sub" not in payload:
         raise HTTPException(status_code=401, detail="Invalid or expired access token")
     if payload.get("type") == "2fa_pending":
         raise HTTPException(status_code=401, detail="Two-factor authentication required")
-    try:
-        return int(payload["sub"])
-    except (ValueError, TypeError):
-        raise HTTPException(status_code=401, detail="Malformed user subject in token")
+    if payload.get("type") == "biometric_reauth":
+        raise HTTPException(status_code=401, detail="Invalid token type")
+    if db is not None:
+        validate_session_claims(payload, db)
+    else:
+        try:
+            int(payload["sub"])
+        except (ValueError, TypeError):
+            raise HTTPException(status_code=401, detail="Malformed user subject in token")
+    return payload
+
+
+def get_current_user_id_from_token(token: str, db: Optional[Session] = None) -> int:
+    """Helper to validate JWT token and extract user_id."""
+    payload = get_current_user_claims_from_token(token, db=db)
+    return int(payload["sub"])
+
+
+def get_current_user_claims_from_req(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_security),
+    token: Optional[str] = Query(None, description="Access token fallback"),
+    auth_token: Optional[str] = Query(None, description="Auth token fallback"),
+    db: Session = Depends(get_db),
+) -> dict:
+    # Prefer Authorization: Bearer header; check auth_token before generic token query param
+    # so endpoints that accept ?token=<resource_token> do not collide with auth fallback.
+    raw_token = None
+    if credentials and credentials.credentials:
+        raw_token = credentials.credentials
+    elif auth_token:
+        raw_token = auth_token
+    elif token:
+        raw_token = token
+
+    if not raw_token:
+        raise HTTPException(status_code=401, detail="Authentication token required")
+
+    return get_current_user_claims_from_token(raw_token, db=db)
 
 
 def get_current_user_from_req(
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(bearer_security),
     token: Optional[str] = Query(None, description="Access token fallback"),
     auth_token: Optional[str] = Query(None, description="Auth token fallback"),
+    db: Session = Depends(get_db),
 ) -> int:
     """
     Extracts authenticated user_id preferring Authorization: Bearer header
-    over URL query parameters to avoid leaking tokens in logs.
+    and enforcing session revocation & token_version checks.
     """
-    raw_token = None
-    if credentials and credentials.credentials:
-        raw_token = credentials.credentials
-    elif token:
-        raw_token = token
-    elif auth_token:
-        raw_token = auth_token
-
-    if not raw_token:
-        raise HTTPException(status_code=401, detail="Authentication token required")
-
-    return get_current_user_id_from_token(raw_token)
+    claims = get_current_user_claims_from_req(
+        credentials=credentials,
+        token=token,
+        auth_token=auth_token,
+        db=db,
+    )
+    return int(claims["sub"])
 
 
 # ── 1. Authenticated WebSocket Signaling Endpoint ─────────────────────────────
@@ -71,21 +103,24 @@ async def secure_call_websocket(
     2. JWT access token (?token=<JWT>) (Backward-compatible).
     """
     user_id: Optional[int] = None
+    socket_claims: Optional[dict] = None
     if ticket:
-        user_id = secure_call_manager.redeem_ticket(ticket)
-        if user_id is None:
-            await websocket.close(code=4001, reason="Invalid or expired ticket")
+        socket_claims = secure_call_manager.redeem_ticket_claims(ticket)
+        if socket_claims is None:
+            await websocket.close(code=4001, reason="Invalid, expired, or revoked ticket")
             return
+        user_id = int(socket_claims["user_id"])
     elif token:
-        user_id = await secure_call_manager.authenticate_socket(token)
-        if user_id is None:
-            await websocket.close(code=4001, reason="Invalid or expired authentication token")
+        socket_claims = await secure_call_manager.authenticate_socket_claims(token)
+        if socket_claims is None:
+            await websocket.close(code=4001, reason="Invalid, expired, or revoked authentication token")
             return
+        user_id = int(socket_claims["user_id"])
     else:
         await websocket.close(code=4001, reason="Authentication token or ticket required")
         return
 
-    await secure_call_manager.connect(user_id, websocket)
+    await secure_call_manager.connect(user_id, websocket, session_claims=socket_claims)
     try:
         # Acknowledge successful authenticated connection
         await websocket.send_json({
@@ -95,7 +130,14 @@ async def secure_call_websocket(
         })
 
         while True:
-            data = await websocket.receive_json()
+            try:
+                data = await asyncio.wait_for(websocket.receive_json(), timeout=30.0)
+            except asyncio.TimeoutError:
+                if not secure_call_manager.verify_socket_session_active(websocket):
+                    await websocket.close(code=4001, reason="Session expired or revoked")
+                    await secure_call_manager.disconnect(user_id, websocket)
+                    return
+                continue
             await secure_call_manager.handle_signaling_event(user_id, data, websocket)
     except WebSocketDisconnect as ws_disc:
         code = getattr(ws_disc, "code", "unknown")
@@ -121,12 +163,12 @@ async def legacy_call_websocket(
         await websocket.close(code=4001, reason="Authentication token required")
         return
 
-    auth_user_id = await secure_call_manager.authenticate_socket(token)
-    if auth_user_id is None or auth_user_id != user_id:
+    socket_claims = await secure_call_manager.authenticate_socket_claims(token)
+    if socket_claims is None or int(socket_claims["user_id"]) != user_id:
         await websocket.close(code=4003, reason="Forbidden: Token does not match requested user ID")
         return
 
-    await secure_call_manager.connect(user_id, websocket)
+    await secure_call_manager.connect(user_id, websocket, session_claims=socket_claims)
     try:
         await websocket.send_json({
             "type": "authenticated",
@@ -134,7 +176,14 @@ async def legacy_call_websocket(
             "status": "ready"
         })
         while True:
-            data = await websocket.receive_json()
+            try:
+                data = await asyncio.wait_for(websocket.receive_json(), timeout=30.0)
+            except asyncio.TimeoutError:
+                if not secure_call_manager.verify_socket_session_active(websocket):
+                    await websocket.close(code=4001, reason="Session expired or revoked")
+                    await secure_call_manager.disconnect(user_id, websocket)
+                    return
+                continue
             await secure_call_manager.handle_signaling_event(user_id, data, websocket)
     except WebSocketDisconnect as ws_disc:
         code = getattr(ws_disc, "code", "unknown")
@@ -149,10 +198,11 @@ async def legacy_call_websocket(
 # ── 2.1 Single-Use WS Ticket Issuer (Phase 3 Hardened Auth) ───────────────────
 @router.post("/call/ticket")
 def create_call_ticket(
-    user_id: int = Depends(get_current_user_from_req),
+    claims: dict = Depends(get_current_user_claims_from_req),
 ):
-    """Issues a short-lived (60s) single-use WebSocket authentication ticket."""
-    ticket = secure_call_manager.create_ticket(user_id)
+    """Issues a short-lived (60s) single-use WebSocket authentication ticket bound to session claims."""
+    user_id = int(claims["sub"])
+    ticket = secure_call_manager.create_ticket(user_id, claims=claims)
     return {"ticket": ticket, "expires_in": 60}
 
 
@@ -203,16 +253,20 @@ def register_device_push_token(
 
 @router.delete("/call/device-token")
 def unregister_device_push_token(
-    token_str: str = Query(..., alias="token"),
+    push_token: Optional[str] = Query(None, description="Device push token to remove"),
+    token_str: Optional[str] = Query(None, alias="token", description="Legacy alias for push token"),
     db: Session = Depends(get_db),
     user_id: int = Depends(get_current_user_from_req),
 ):
-    """Removes a push token when user logs out."""
+    """Removes a push token when user logs out (prefers Authorization: Bearer header)."""
+    target_token = (push_token or token_str or "").strip()
+    if not target_token:
+        raise HTTPException(status_code=400, detail="push_token is required")
     deleted_count = (
         db.query(DevicePushToken)
         .filter(
             (DevicePushToken.user_id == user_id) &
-            (DevicePushToken.token == token_str)
+            (DevicePushToken.token == target_token)
         )
         .delete()
     )

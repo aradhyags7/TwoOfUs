@@ -5,3 +5,4 @@ from .message import Message
 from .media import Media
 from .memory import DiaryMemory
 from .call import CallSession, DevicePushToken
+from .biometric import BiometricCredential, BiometricChallenge, SchemaMigration

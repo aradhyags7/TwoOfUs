@@ -45,8 +45,10 @@ class SecureSignalingManager:
         self._rate_limits: Dict[int, List[float]] = {}
         # Max signaling messages allowed per 1-second window
         self._rate_limit_max_per_sec = 40
-        # Single-use short-lived WS tickets: ticket_str -> (user_id, expires_at)
-        self._tickets: Dict[str, Tuple[int, float]] = {}
+        # Single-use short-lived WS tickets: ticket_str -> (user_id, expires_at, ver, cred_id)
+        self._tickets: Dict[str, Tuple[int, float, Optional[int], Optional[str]]] = {}
+        # Active WebSocket session claims: websocket -> {"user_id": int, "ver": int, "cred_id": Optional[str]}
+        self._socket_claims: Dict[WebSocket, Dict[str, Any]] = {}
         # Pending ringing ack events for online callees: call_id -> asyncio.Event
         self._pending_ringing_acks: Dict[int, asyncio.Event] = {}
         # Timeout in seconds to wait for callee call_ringing ack before fallback to FCM push
@@ -55,6 +57,7 @@ class SecureSignalingManager:
         self._lock = asyncio.Lock()
         # Diagnostic debug logging flag
         self._call_debug = os.getenv("CALL_DEBUG", "true").lower() == "true"
+        self._pubsub_task: Optional[asyncio.Task] = None
 
     def _log(self, msg: str):
         """Diagnostic logger enabled via CALL_DEBUG environment variable."""
@@ -105,57 +108,148 @@ class SecureSignalingManager:
         finally:
             self._pending_ringing_acks.pop(session_id, None)
 
-    def create_ticket(self, user_id: int) -> str:
-        """Generates a short-lived (60s) single-use WebSocket ticket."""
+    def create_ticket(self, user_id: int, claims: Optional[Dict[str, Any]] = None) -> str:
+        """
+        Generates a short-lived (60s) single-use WebSocket ticket bound to session claims.
+        Uses Redis when configured so any backend worker can redeem single-use tickets cleanly.
+        """
+        from ..core.rate_limiter import get_shared_redis_client
+
         now = time.time()
         ticket = f"call_ticket_{uuid.uuid4().hex}"
-        # Prune expired tickets
+        token_ver = None
+        cred_id = None
+        if claims:
+            if claims.get("ver") is not None:
+                try:
+                    token_ver = int(claims["ver"])
+                except (TypeError, ValueError):
+                    token_ver = None
+            cred_id = claims.get("cred_id")
+
+        redis_client = get_shared_redis_client()
+        if redis_client is not None:
+            try:
+                payload = json.dumps({
+                    "user_id": user_id,
+                    "ver": token_ver,
+                    "cred_id": str(cred_id) if cred_id else None,
+                })
+                redis_client.set(f"twoofus:ws_ticket:{ticket}", payload, ex=60)
+                self._log(f"Created Redis single-use WS ticket for user {user_id}")
+                return ticket
+            except Exception:
+                pass
+
         self._tickets = {k: v for k, v in self._tickets.items() if v[1] > now}
-        self._tickets[ticket] = (user_id, now + 60.0)
+        self._tickets[ticket] = (user_id, now + 60.0, token_ver, str(cred_id) if cred_id else None)
         self._log(f"Created single-use WS ticket for user {user_id}")
         return ticket
 
-    def redeem_ticket(self, ticket: str) -> Optional[int]:
-        """Validates and redeems a single-use WebSocket ticket."""
-        now = time.time()
-        if not ticket or ticket not in self._tickets:
-            self._log(f"Rejected invalid or non-existent ticket: {ticket}")
+    def _validate_claims_against_db(self, payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        from ..core.auth_deps import validate_session_claims
+        db = _get_db_session()
+        try:
+            user = validate_session_claims(payload, db)
+            return {
+                "user_id": int(user.id),
+                "ver": int(getattr(user, "token_version", 1) or 1),
+                "cred_id": str(payload["cred_id"]) if payload.get("cred_id") else None,
+            }
+        except Exception:
             return None
-        user_id, expires_at = self._tickets.pop(ticket)
-        if now > expires_at:
-            self._log(f"Rejected expired ticket for user {user_id}")
+        finally:
+            db.close()
+
+    def redeem_ticket_claims(self, ticket: str) -> Optional[Dict[str, Any]]:
+        """Validates and atomically redeems a single-use WS ticket across workers."""
+        from ..core.rate_limiter import get_shared_redis_client
+
+        if not ticket:
+            return None
+
+        user_id: Optional[int] = None
+        token_ver: Optional[int] = None
+        cred_id: Optional[str] = None
+
+        redis_client = get_shared_redis_client()
+        if redis_client is not None:
+            try:
+                raw = redis_client.eval(
+                    "local v = redis.call('GET', KEYS[1]); if v then redis.call('DEL', KEYS[1]); end; return v",
+                    1,
+                    f"twoofus:ws_ticket:{ticket}",
+                )
+                if raw:
+                    parsed = json.loads(raw)
+                    user_id = int(parsed["user_id"])
+                    token_ver = parsed.get("ver")
+                    cred_id = parsed.get("cred_id")
+            except Exception:
+                pass
+
+        if user_id is None:
+            now = time.time()
+            if ticket not in self._tickets:
+                self._log(f"Rejected invalid or non-existent ticket: {ticket}")
+                return None
+            user_id, expires_at, token_ver, cred_id = self._tickets.pop(ticket)
+            if now > expires_at:
+                self._log(f"Rejected expired ticket for user {user_id}")
+                return None
+
+        payload: Dict[str, Any] = {"sub": str(user_id)}
+        if token_ver is not None:
+            payload["ver"] = token_ver
+        if cred_id:
+            payload["cred_id"] = cred_id
+        claims = self._validate_claims_against_db(payload)
+        if not claims:
+            self._log(f"Rejected revoked ticket for user {user_id}")
             return None
         self._log(f"Successfully redeemed single-use ticket for user {user_id}")
-        return user_id
+        return claims
+
+    def redeem_ticket(self, ticket: str) -> Optional[int]:
+        """Backward-compatible helper returning user_id for a valid ticket."""
+        claims = self.redeem_ticket_claims(ticket)
+        return int(claims["user_id"]) if claims else None
 
     def get_user_socket_count(self, user_id: int) -> int:
         """Returns count of active WebSocket connections for user."""
         return len(self._connections.get(user_id, set()))
 
-    async def authenticate_socket(self, token: str) -> Optional[int]:
-        """Validates JWT token and extracts user_id. Returns None if invalid or expired."""
+    async def authenticate_socket_claims(self, token: str) -> Optional[Dict[str, Any]]:
+        """Validates JWT signature, token type, token_version, and biometric revocation."""
         if not token:
             return None
         payload = decode_access_token(token)
         if not payload or "sub" not in payload:
             return None
-        try:
-            return int(payload["sub"])
-        except (ValueError, TypeError):
+        if payload.get("type") in ("2fa_pending", "biometric_reauth"):
             return None
+        return self._validate_claims_against_db(payload)
 
-    async def connect(self, user_id: int, websocket: WebSocket):
-        """Registers an authenticated WebSocket connection."""
+    async def authenticate_socket(self, token: str) -> Optional[int]:
+        """Validates JWT token and extracts user_id. Returns None if invalid, expired, or revoked."""
+        claims = await self.authenticate_socket_claims(token)
+        return int(claims["user_id"]) if claims else None
+
+    async def connect(self, user_id: int, websocket: WebSocket, session_claims: Optional[Dict[str, Any]] = None):
+        """Registers an authenticated WebSocket connection and its bound session claims."""
         await websocket.accept()
         async with self._lock:
             if user_id not in self._connections:
                 self._connections[user_id] = set()
             self._connections[user_id].add(websocket)
+            if session_claims:
+                self._socket_claims[websocket] = session_claims
         self._log(f"User {user_id} connected WebSocket (active sockets: {len(self._connections[user_id])})")
 
     async def disconnect(self, user_id: int, websocket: WebSocket):
         """Removes a WebSocket connection and cleans up empty sets."""
         async with self._lock:
+            self._socket_claims.pop(websocket, None)
             if user_id in self._connections:
                 self._connections[user_id].discard(websocket)
                 if not self._connections[user_id]:
@@ -171,6 +265,101 @@ class SecureSignalingManager:
                 self.clean_stale_sessions(db)
             finally:
                 db.close()
+
+    def verify_socket_session_active(self, websocket: WebSocket) -> bool:
+        """Re-verifies bound token_version and biometric credential revocation for live sockets."""
+        claims = self._socket_claims.get(websocket)
+        if not claims:
+            return True
+        payload: Dict[str, Any] = {"sub": str(claims["user_id"]), "ver": claims.get("ver")}
+        if claims.get("cred_id"):
+            payload["cred_id"] = claims["cred_id"]
+        return self._validate_claims_against_db(payload) is not None
+
+    def _close_matching_sockets_local(self, user_id: int, cred_id: Optional[str] = None) -> None:
+        self._tickets = {
+            k: v
+            for k, v in self._tickets.items()
+            if not (v[0] == user_id and (cred_id is None or v[3] == cred_id))
+        }
+        to_close: List[WebSocket] = []
+        for ws in list(self._connections.get(user_id, set())):
+            claims = self._socket_claims.get(ws)
+            if cred_id is None or (claims and claims.get("cred_id") == cred_id):
+                to_close.append(ws)
+        if not to_close:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop and loop.is_running():
+            for ws in to_close:
+                loop.create_task(self._force_close_socket(user_id, ws))
+
+    def revoke_user_sessions_sync(self, user_id: int, cred_id: Optional[str] = None) -> None:
+        """
+        Drops local tickets, closes affected local sockets, and publishes a
+        cross-worker Redis Pub/Sub revocation notice for multi-worker deployments.
+        """
+        from ..core.rate_limiter import get_shared_redis_client
+
+        self._close_matching_sockets_local(user_id, cred_id=cred_id)
+        redis_client = get_shared_redis_client()
+        if redis_client is not None:
+            try:
+                redis_client.publish(
+                    "twoofus:ws_revocations",
+                    json.dumps({"user_id": user_id, "cred_id": cred_id}),
+                )
+            except Exception:
+                pass
+
+    def start_revocation_listener(self) -> None:
+        """Starts a background Redis Pub/Sub listener so other workers immediately close revoked sockets."""
+        from ..core.rate_limiter import get_shared_redis_client
+
+        if self._pubsub_task is not None and not self._pubsub_task.done():
+            return
+        redis_client = get_shared_redis_client()
+        if redis_client is None:
+            return
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _listen() -> None:
+            while True:
+                try:
+                    pubsub = await asyncio.to_thread(redis_client.pubsub)
+                    await asyncio.to_thread(pubsub.subscribe, "twoofus:ws_revocations")
+                    while True:
+                        msg = await asyncio.to_thread(pubsub.get_message, True, 1.0)
+                        if msg and msg.get("type") == "message":
+                            try:
+                                evt = json.loads(msg["data"])
+                                self._close_matching_sockets_local(
+                                    int(evt["user_id"]),
+                                    cred_id=evt.get("cred_id"),
+                                )
+                            except Exception:
+                                pass
+                        await asyncio.sleep(0.05)
+                except asyncio.CancelledError:
+                    break
+                except Exception:
+                    await asyncio.sleep(1.0)
+
+        self._pubsub_task = loop.create_task(_listen())
+
+    async def _force_close_socket(self, user_id: int, ws: WebSocket) -> None:
+        try:
+            await ws.close(code=4001, reason="Session revoked")
+        except Exception:
+            pass
+        await self.disconnect(user_id, ws)
 
     def is_user_online(self, user_id: int) -> bool:
         """Checks if user has at least one active signaling WebSocket."""
@@ -284,8 +473,13 @@ class SecureSignalingManager:
     ):
         """
         Validates, authorizes, and dispatches real-time signaling events.
-        Enforces strict authentication, relationship authorization, and call state bounds.
+        Enforces strict authentication (including live revocation checks), relationship authorization, and call state bounds.
         """
+        if not self.verify_socket_session_active(websocket):
+            await websocket.close(code=4001, reason="Session expired or biometric credential revoked")
+            await self.disconnect(sender_id, websocket)
+            return
+
         if not isinstance(raw_data, dict):
             await websocket.send_json({"type": "error", "detail": "Malformed JSON payload"})
             return

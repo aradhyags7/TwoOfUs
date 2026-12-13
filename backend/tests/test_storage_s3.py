@@ -108,13 +108,13 @@ def override_get_db():
         db.close()
 
 
-app.dependency_overrides[get_db] = override_get_db
 client = TestClient(app)
 
 
 class StorageAbstractionTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls._prev_overrides = dict(app.dependency_overrides)
         app.dependency_overrides[get_db] = override_get_db
         Base.metadata.create_all(bind=test_engine)
         db = TestingSessionLocal()
@@ -169,6 +169,7 @@ class StorageAbstractionTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         app.dependency_overrides.clear()
+        app.dependency_overrides.update(cls._prev_overrides)
         Base.metadata.drop_all(bind=test_engine)
         test_engine.dispose()
         if os.path.exists(TEST_DB_PATH):
@@ -408,10 +409,20 @@ class StorageAbstractionTests(unittest.TestCase):
             main_mod.storage_backend = orig_backend
 
     def test_07_missing_object_returns_404_no_crash(self):
-        # Request non-existent upload path
-        res = client.get("/uploads/media/images/nonexistent_file_12345.jpg")
-        self.assertEqual(res.status_code, 404)
-        self.assertIn("File no longer available", res.json()["detail"])
+        # Raw /uploads/media/... access remains strictly blocked even when object is absent
+        blocked_raw = client.get("/uploads/media/images/nonexistent_file_12345.jpg")
+        self.assertEqual(blocked_raw.status_code, 403)
+        self.assertIn("Direct access to this resource is prohibited", blocked_raw.json()["detail"])
+
+        # Authenticated protected media route returns 404 for nonexistent media ID
+        res_media = client.get("/media/999999/file", headers=self.headers_u1)
+        self.assertEqual(res_media.status_code, 404)
+        self.assertIn("Media not found", res_media.json()["detail"])
+
+        # Public avatar prefix returns 404 cleanly without crashing when object is absent
+        res_avatar = client.get("/uploads/avatars/nonexistent_avatar_12345.jpg")
+        self.assertEqual(res_avatar.status_code, 404)
+        self.assertIn("File no longer available", res_avatar.json()["detail"])
 
     def test_08_blocked_extension_and_size_limits_enforced(self):
         from fastapi import HTTPException

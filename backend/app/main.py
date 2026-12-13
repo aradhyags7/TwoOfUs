@@ -20,14 +20,25 @@ from sqlalchemy.orm import Session
 
 from .core.config import settings
 from .core.database import Base, SessionLocal, engine, migration_engine, check_db_health, get_db
+from .core.migrations import run_versioned_migrations
+from .core.auth_deps import (
+    enforce_production_https,
+    get_current_user,
+    validate_session_claims,
+)
 from .core.security import (
     create_access_token,
     decode_access_token,
     hash_password,
     verify_password,
 )
-from .models import ConnectionPin, Message, Pair, User, Media, DiaryMemory, CallSession, DevicePushToken
+from .models import ConnectionPin, Message, Pair, User, Media, DiaryMemory, CallSession, DevicePushToken, BiometricCredential
 from .routes.call_signaling import router as call_signaling_router
+from .routes.biometric_auth import (
+    router as biometric_auth_router,
+    revoke_all_user_biometric_credentials,
+)
+from .services.biometric_auth import cleanup_expired_challenges
 from .services.signaling_manager import secure_call_manager
 from .schemas.auth import ConnectByPin, UserCreate, UserLogin, PublicKeyUploadRequest, GoogleAuthRequest
 
@@ -80,102 +91,12 @@ from .services.email_service import (
 
 from sqlalchemy import inspect
 
-# Create tables and auto-migrate missing columns
+# Create tables and run safe versioned migrations
 def run_auto_migrations(target_engine=None):
-    """Creates missing tables and runs inspect-based ALTER TABLE migrations idempotently."""
+    """Creates missing tables and runs versioned migrations idempotently."""
     if target_engine is None:
         target_engine = migration_engine
-    Base.metadata.create_all(bind=target_engine)
-    inspector = inspect(target_engine)
-    is_sqlite = target_engine.url.drivername.startswith("sqlite")
-    bool_default = "0" if is_sqlite else "FALSE"
-    with target_engine.connect() as conn:
-        # Message columns
-        if inspector.has_table("messages"):
-            msg_cols = [c["name"] for c in inspector.get_columns("messages")]
-            if "is_edited" not in msg_cols:
-                conn.execute(text(f"ALTER TABLE messages ADD COLUMN is_edited BOOLEAN DEFAULT {bool_default};"))
-            if "nonce" not in msg_cols:
-                conn.execute(text("ALTER TABLE messages ADD COLUMN nonce TEXT;"))
-            if "is_encrypted" not in msg_cols:
-                conn.execute(text(f"ALTER TABLE messages ADD COLUMN is_encrypted BOOLEAN DEFAULT {bool_default};"))
-
-        # User columns
-        if inspector.has_table("users"):
-            user_cols = [c["name"] for c in inspector.get_columns("users")]
-            if "public_key" not in user_cols:
-                conn.execute(text("ALTER TABLE users ADD COLUMN public_key TEXT;"))
-            if "avatar_url" not in user_cols:
-                conn.execute(text("ALTER TABLE users ADD COLUMN avatar_url TEXT;"))
-            if "reset_otp" not in user_cols:
-                conn.execute(text("ALTER TABLE users ADD COLUMN reset_otp TEXT;"))
-            if "reset_otp_expires_at" not in user_cols:
-                conn.execute(text("ALTER TABLE users ADD COLUMN reset_otp_expires_at TIMESTAMP;"))
-            if "is_2fa_enabled" not in user_cols:
-                conn.execute(text(f"ALTER TABLE users ADD COLUMN is_2fa_enabled BOOLEAN DEFAULT {bool_default};"))
-            if "two_factor_method" not in user_cols:
-                conn.execute(text("ALTER TABLE users ADD COLUMN two_factor_method TEXT DEFAULT 'totp';"))
-            if "totp_secret" not in user_cols:
-                conn.execute(text("ALTER TABLE users ADD COLUMN totp_secret TEXT;"))
-            if "backup_codes" not in user_cols:
-                conn.execute(text("ALTER TABLE users ADD COLUMN backup_codes TEXT;"))
-            if "email_2fa_otp" not in user_cols:
-                conn.execute(text("ALTER TABLE users ADD COLUMN email_2fa_otp TEXT;"))
-            if "email_2fa_expires_at" not in user_cols:
-                conn.execute(text("ALTER TABLE users ADD COLUMN email_2fa_expires_at TIMESTAMP;"))
-            if "last_totp_time_step" not in user_cols:
-                conn.execute(text("ALTER TABLE users ADD COLUMN last_totp_time_step INTEGER;"))
-            if "google_id" not in user_cols:
-                conn.execute(text("ALTER TABLE users ADD COLUMN google_id TEXT;"))
-            if "last_seen" not in user_cols:
-                conn.execute(text("ALTER TABLE users ADD COLUMN last_seen TIMESTAMP;"))
-
-        # Media columns
-        if inspector.has_table("media"):
-            media_cols = [c["name"] for c in inspector.get_columns("media")]
-            if "is_encrypted" not in media_cols:
-                conn.execute(text(f"ALTER TABLE media ADD COLUMN is_encrypted BOOLEAN DEFAULT {bool_default};"))
-            if "is_view_once" not in media_cols:
-                conn.execute(text(f"ALTER TABLE media ADD COLUMN is_view_once BOOLEAN DEFAULT {bool_default};"))
-            if "is_expired" not in media_cols:
-                conn.execute(text(f"ALTER TABLE media ADD COLUMN is_expired BOOLEAN DEFAULT {bool_default};"))
-            if "viewed_at" not in media_cols:
-                conn.execute(text("ALTER TABLE media ADD COLUMN viewed_at TIMESTAMP;"))
-            if "encrypted_media_key" not in media_cols:
-                conn.execute(text("ALTER TABLE media ADD COLUMN encrypted_media_key TEXT;"))
-            if "encryption_nonce" not in media_cols:
-                conn.execute(text("ALTER TABLE media ADD COLUMN encryption_nonce TEXT;"))
-            if "ciphertext_hash" not in media_cols:
-                conn.execute(text("ALTER TABLE media ADD COLUMN ciphertext_hash TEXT;"))
-
-        # Diary Memories columns
-        if inspector.has_table("diary_memories"):
-            dm_cols = [c["name"] for c in inspector.get_columns("diary_memories")]
-            if "is_encrypted" not in dm_cols:
-                conn.execute(text(f"ALTER TABLE diary_memories ADD COLUMN is_encrypted BOOLEAN DEFAULT {bool_default};"))
-            if "content_nonce" not in dm_cols:
-                conn.execute(text("ALTER TABLE diary_memories ADD COLUMN content_nonce TEXT;"))
-            if "photo_nonce" not in dm_cols:
-                conn.execute(text("ALTER TABLE diary_memories ADD COLUMN photo_nonce TEXT;"))
-
-        # Connection Pin columns
-        if inspector.has_table("connection_pins"):
-            pin_cols = [c["name"] for c in inspector.get_columns("connection_pins")]
-            if "created_at" not in pin_cols:
-                conn.execute(text("ALTER TABLE connection_pins ADD COLUMN created_at TIMESTAMP;"))
-            if "expires_at" not in pin_cols:
-                conn.execute(text("ALTER TABLE connection_pins ADD COLUMN expires_at TIMESTAMP;"))
-            if "is_consumed" not in pin_cols:
-                conn.execute(text(f"ALTER TABLE connection_pins ADD COLUMN is_consumed BOOLEAN DEFAULT {bool_default};"))
-
-        # Call session columns
-        if inspector.has_table("call_sessions"):
-            call_cols = [c["name"] for c in inspector.get_columns("call_sessions")]
-            if "rejection_reason" not in call_cols:
-                conn.execute(text("ALTER TABLE call_sessions ADD COLUMN rejection_reason TEXT;"))
-            if "ended_reason" not in call_cols:
-                conn.execute(text("ALTER TABLE call_sessions ADD COLUMN ended_reason TEXT;"))
-        conn.commit()
+    return run_versioned_migrations(target_engine)
 
 
 # Create tables and auto-migrate missing columns on module load
@@ -236,20 +157,24 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Mount call signaling router for WebSockets and TURN credentials
+# Mount call signaling and biometric authentication routers
 app.include_router(call_signaling_router)
+app.include_router(biometric_auth_router)
 
 
 @app.on_event("startup")
-def on_startup():
-    """Startup tasks: clean stale calling sessions and verify components."""
+async def on_startup():
+    """Startup tasks: clean stale calling sessions, expired biometric challenges, and start WS revocation listener."""
     db = SessionLocal()
     try:
         secure_call_manager.clean_stale_sessions(db)
+        cleanup_expired_challenges(db)
+        db.commit()
     except Exception as e:
-        print(f"[STARTUP] Error cleaning stale call sessions: {e}", flush=True)
+        print(f"[STARTUP] Error cleaning stale sessions/challenges: {e}", flush=True)
     finally:
         db.close()
+    secure_call_manager.start_revocation_listener()
 
 
 os.makedirs("uploads/avatars", exist_ok=True)
@@ -277,6 +202,9 @@ def serve_uploaded_file(
             raise HTTPException(status_code=401, detail="Invalid token")
         if payload.get("type") == "2fa_pending":
             raise HTTPException(status_code=401, detail="Two-factor authentication required")
+        if payload.get("type") == "biometric_reauth":
+            raise HTTPException(status_code=401, detail="Invalid token type")
+        validate_session_claims(payload, db)
 
         user_id = int(payload["sub"])
 
@@ -384,29 +312,8 @@ def terms_of_service():
 
 
 
+# Auth dependencies (imported from .core.auth_deps)
 security = HTTPBearer()
-
-
-def get_current_user(
-    credentials: HTTPAuthorizationCredentials = Depends(security)
-):
-    token = credentials.credentials
-    payload = decode_access_token(token)
-
-    if payload is None:
-        print(f"[AUTH REJECTED]: Invalid or expired token: '{token}'")
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid token"
-        )
-
-    if payload.get("type") == "2fa_pending":
-        raise HTTPException(
-            status_code=401,
-            detail="Two-factor authentication required"
-        )
-
-    return payload
 
 
 def get_user_by_id(db: Session, user_id: int) -> User:
@@ -420,8 +327,9 @@ def get_user_from_token_str(token: str, db: Session) -> User:
     payload = decode_access_token(token)
     if not payload or not payload.get("sub"):
         raise HTTPException(status_code=401, detail="Invalid token")
-    user_id = int(payload["sub"])
-    return get_user_by_id(db, user_id)
+    if payload.get("type") in ("2fa_pending", "biometric_reauth"):
+        raise HTTPException(status_code=401, detail="Invalid token type")
+    return validate_session_claims(payload, db)
 
 
 def verify_pair_access(db: Session, user1_id: int, user2_id: int) -> Optional[Pair]:
@@ -528,9 +436,12 @@ def register_user(
 @app.post("/login", dependencies=[Depends(rate_limit_login)])
 def login(
     user: UserLogin,
+    request: Request,
     db: Session = Depends(get_db)
 ):
+    enforce_production_https(request)
     login_input = user.email.strip()
+    rate_limit_login.limiter.check_key(f"acct:{login_input.lower()}")
 
     filter_condition = (
         (func.lower(User.email) == login_input.lower()) |
@@ -560,18 +471,28 @@ def login(
             detail="Invalid email or password"
         )
 
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+    token_ver = int(getattr(existing_user, "token_version", 1) or 1)
+    session_id = secrets.token_hex(16)
+
     if existing_user.is_2fa_enabled:
         temp_token = create_access_token(
             data={
                 "sub": str(existing_user.id),
                 "email": existing_user.email,
-                "type": "2fa_pending"
-            }
+                "type": "2fa_pending",
+                "amr": ["pwd"],
+                "first_factor_method": "password",
+                "auth_time": now_ts,
+                "sid": session_id,
+                "ver": token_ver,
+            },
+            expires_delta=timedelta(minutes=10),
         )
         method = existing_user.two_factor_method or "totp"
         otp = None
         if method == "email":
-            otp = "".join(choices(string.digits, k=6))
+            otp = "".join(secrets.choice(string.digits) for _ in range(6))
             existing_user.email_2fa_otp = otp
             existing_user.email_2fa_expires_at = datetime.now(timezone.utc) + timedelta(minutes=10)
             db.commit()
@@ -587,7 +508,12 @@ def login(
     access_token = create_access_token(
         data={
             "sub": str(existing_user.id),
-            "email": existing_user.email
+            "email": existing_user.email,
+            "amr": ["pwd"],
+            "first_factor_method": "password",
+            "auth_time": now_ts,
+            "sid": session_id,
+            "ver": token_ver,
         }
     )
 
@@ -606,8 +532,10 @@ def login(
 @app.post("/auth/google", dependencies=[Depends(rate_limit_login)])
 async def google_auth(
     payload: GoogleAuthRequest,
+    request: Request,
     db: Session = Depends(get_db)
 ):
+    enforce_production_https(request)
     id_token = payload.id_token.strip() if payload.id_token else None
     access_token = payload.access_token.strip() if payload.access_token else None
 
@@ -704,19 +632,29 @@ async def google_auth(
             db.commit()
             db.refresh(user)
 
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+    token_ver = int(getattr(user, "token_version", 1) or 1)
+    session_id = secrets.token_hex(16)
+
     # Check 2FA
     if user.is_2fa_enabled:
         temp_token = create_access_token(
             data={
                 "sub": str(user.id),
                 "email": user.email,
-                "type": "2fa_pending"
-            }
+                "type": "2fa_pending",
+                "amr": ["google"],
+                "first_factor_method": "google",
+                "auth_time": now_ts,
+                "sid": session_id,
+                "ver": token_ver,
+            },
+            expires_delta=timedelta(minutes=10),
         )
         method = user.two_factor_method or "totp"
         otp = None
         if method == "email":
-            otp = "".join(choices(string.digits, k=6))
+            otp = "".join(secrets.choice(string.digits) for _ in range(6))
             user.email_2fa_otp = otp
             user.email_2fa_expires_at = datetime.now(timezone.utc) + timedelta(minutes=10)
             db.commit()
@@ -732,7 +670,12 @@ async def google_auth(
     access_token = create_access_token(
         data={
             "sub": str(user.id),
-            "email": user.email
+            "email": user.email,
+            "amr": ["google"],
+            "first_factor_method": "google",
+            "auth_time": now_ts,
+            "sid": session_id,
+            "ver": token_ver,
         }
     )
 
@@ -768,30 +711,31 @@ def setup_2fa(
     }
 
 
-@app.post("/2fa/email/send-code")
+@app.post("/2fa/email/send-code", dependencies=[Depends(rate_limit_otp)])
 def send_2fa_email_code(
     req: Optional[Send2FAEmailRequest] = None,
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(HTTPBearer(auto_error=False)),
     db: Session = Depends(get_db)
 ):
     user = None
-    # 1. Check temp_token in request body
+    # 1. Check temp_token in request body (validate version & revocation)
     if req and req.temp_token and req.temp_token.strip():
         payload = decode_access_token(req.temp_token.strip())
-        if payload and payload.get("sub"):
-            user = db.query(User).filter(User.id == int(payload["sub"])).first()
+        if payload and payload.get("sub") and payload.get("type") != "biometric_reauth":
+            user = validate_session_claims(payload, db)
 
     # 2. Check Authorization Bearer header
     if not user and credentials and credentials.credentials:
         payload = decode_access_token(credentials.credentials)
-        if payload and payload.get("sub"):
-            user = db.query(User).filter(User.id == int(payload["sub"])).first()
+        if payload and payload.get("sub") and payload.get("type") != "biometric_reauth":
+            user = validate_session_claims(payload, db)
 
     if not user:
         raise HTTPException(
             status_code=401,
             detail="Authentication or valid 2FA temporary token required"
         )
+    rate_limit_otp.limiter.check_key(f"email2fa:{user.id}")
 
     otp = "".join(choices(string.digits, k=6))
     user.email_2fa_otp = otp
@@ -911,8 +855,10 @@ def disable_2fa(
 @app.post("/2fa/verify-login", dependencies=[Depends(rate_limit_otp)])
 def verify_2fa_login(
     req: TwoFactorVerifyLoginRequest,
+    request: Request,
     db: Session = Depends(get_db)
 ):
+    enforce_production_https(request)
     payload = decode_access_token(req.temp_token)
     if not payload or payload.get("type") != "2fa_pending":
         raise HTTPException(
@@ -921,7 +867,10 @@ def verify_2fa_login(
         )
 
     user_id = int(payload["sub"])
-    user = get_user_by_id(db, user_id)
+    rate_limit_otp.limiter.check_key(f"2fa_verify:{user_id}")
+    user = validate_session_claims(payload, db)
+    current_ver = int(getattr(user, "token_version", 1) or 1)
+    cred_id = payload.get("cred_id")
 
     if not user.is_2fa_enabled:
         raise HTTPException(
@@ -970,19 +919,36 @@ def verify_2fa_login(
             detail="Invalid 6-digit code or backup recovery code"
         )
 
-    access_token = create_access_token(
-        data={
-            "sub": str(user.id),
-            "email": user.email
-        }
-    )
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+    prior_amr = payload.get("amr") or []
+    amr = list(dict.fromkeys([*prior_amr, "2fa"]))
+    first_factor = payload.get("first_factor_method")
+    orig_auth_time = payload.get("auth_time") or now_ts
+    session_id = payload.get("sid") or secrets.token_hex(16)
+
+    token_claims: Dict[str, Any] = {
+        "sub": str(user.id),
+        "email": user.email,
+        "amr": amr,
+        "auth_time": orig_auth_time,
+        "second_factor_time": now_ts,
+        "sid": session_id,
+        "ver": current_ver,
+    }
+    if first_factor:
+        token_claims["first_factor_method"] = first_factor
+    if cred_id:
+        token_claims["cred_id"] = cred_id
+
+    access_token = create_access_token(data=token_claims)
 
     return {
         "access_token": access_token,
         "token_type": "bearer",
         "user_id": user.id,
         "email": user.email,
-        "username": user.username
+        "username": user.username,
+        "auth_method": first_factor or "2fa",
     }
 
 
@@ -1007,8 +973,10 @@ def get_2fa_status(
 @app.post("/forgot-password", dependencies=[Depends(rate_limit_reset)])
 def forgot_password(
     data: ForgotPasswordRequest,
+    request: Request,
     db: Session = Depends(get_db)
 ):
+    enforce_production_https(request)
     query_str = data.email_or_username.strip().lower()
     user = (
         db.query(User)
@@ -1025,7 +993,7 @@ def forgot_password(
         )
 
     # Generate 6-digit cryptographic reset code
-    code = ''.join(choices(string.digits, k=6))
+    code = ''.join(secrets.choice(string.digits) for _ in range(6))
     user.reset_otp = code
     user.reset_otp_expires_at = datetime.now(timezone.utc) + timedelta(minutes=15)
     db.commit()
@@ -1033,9 +1001,18 @@ def forgot_password(
     # Dispatch email
     send_password_reset_email(to_email=str(user.email), username=str(user.username), code=code)
 
+    email_str = str(user.email)
+    if "@" in email_str:
+        local, domain = email_str.split("@", 1)
+        masked_email = f"{local[:2]}***@{domain}" if len(local) > 2 else f"{local[:1]}***@{domain}"
+    else:
+        masked_email = email_str
+
     return {
-        "message": f"Reset code sent to your registered email",
+        "success": True,
+        "message": "Reset code sent to your registered email",
         "email": user.email,
+        "masked_email": masked_email,
         "username": user.username,
         "expires_in_minutes": 15,
     }
@@ -1047,8 +1024,10 @@ def forgot_password(
 @app.post("/reset-password", dependencies=[Depends(rate_limit_reset)])
 def reset_password(
     data: ResetPasswordRequest,
+    request: Request,
     db: Session = Depends(get_db)
 ):
+    enforce_production_https(request)
     query_str = data.email_or_username.strip().lower()
     code_input = data.reset_code.strip()
     new_pwd = data.new_password.strip()
@@ -1089,13 +1068,18 @@ def reset_password(
                 detail="Reset code has expired. Please request a new code."
             )
 
-    # Update password and clear OTP
+    # Update password, clear OTP, invalidate active sessions, and revoke all biometric credentials
     user.password_hash = hash_password(new_pwd)
     user.reset_otp = None
     user.reset_otp_expires_at = None
+    user.token_version = int(getattr(user, "token_version", 1) or 1) + 1
+    revoke_all_user_biometric_credentials(db, user.id, reason="password_reset")
     db.commit()
+    from .services.signaling_manager import secure_call_manager
+    secure_call_manager.revoke_user_sessions_sync(user.id)
 
     return {
+        "success": True,
         "message": "Password reset successfully! You can now log in with your new password."
     }
 

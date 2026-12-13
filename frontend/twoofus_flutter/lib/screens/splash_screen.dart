@@ -4,7 +4,6 @@ import 'package:flutter/material.dart';
 
 import '../services/api_service.dart';
 import '../services/security_service.dart';
-import '../services/call_service.dart';
 import '../theme/app_theme.dart';
 import '../theme/theme_controller.dart';
 import '../utils/session.dart';
@@ -105,13 +104,12 @@ class _SplashScreenState extends State<SplashScreen>
 
     if (!mounted) return;
 
-    final isLoggedIn = await Session.isLoggedIn();
+    final isLoggedIn = await Session.hasValidSession();
     if (!isLoggedIn) {
       _navigate(const LoginScreen());
       return;
     }
 
-    CallService.startIncomingCallWatcher();
 
     final token = (await Session.getToken())!;
     final userId = (await Session.getUserId())!;
@@ -121,8 +119,21 @@ class _SplashScreenState extends State<SplashScreen>
     // Attempt to verify/refresh pair status from backend (with quick timeout)
     Map<String, dynamic>? pairStatus;
     try {
-      pairStatus = await ApiService.getPairStatus(userId, token: token)
-          .timeout(const Duration(milliseconds: 2500));
+      final authState = await ApiService.getPairStatusWithAuthState(
+        userId,
+        token: token,
+      );
+      if (authState['unauthorized'] == true) {
+        // Server rejected JWT (expired, password reset, or revoked biometric credential).
+        // Clear JWT cleanly while preserving biometric device enrollments for re-login.
+        await Session.expireSession();
+        if (!mounted) return;
+        _navigate(const LoginScreen());
+        return;
+      }
+      if (authState['ok'] == true && authState['data'] is Map<String, dynamic>) {
+        pairStatus = authState['data'] as Map<String, dynamic>;
+      }
     } catch (_) {}
 
     if (!mounted) return;

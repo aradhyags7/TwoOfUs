@@ -129,6 +129,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
   Message?    _replyingTo;
   Message?    _editingMsg;
   final Set<int>    _deletedIds  = {};
+  String get _hiddenEntriesKey => 'hidden_entries_${_myId}_${widget.partnerId}';
   final Map<int, String> _reactions = {};
   String? _sendErrorMessage;
 
@@ -334,6 +335,8 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
     final token = await Session.getToken();
     if (!mounted) return;
     if (_myId case final myId?) {
+      final hidden = prefs.getStringList(_hiddenEntriesKey) ?? const <String>[];
+      _deletedIds.addAll(hidden.map(int.tryParse).whereType<int>());
       _restoringDraft = true;
       if (_msgCtrl.text.isEmpty) {
         _msgCtrl.text = Session.getChatDraft(myId, widget.partnerId);
@@ -453,6 +456,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
       _syncedMessages = localMessages;
       _callLogMessages = _synthesizeCallLogMessages(localCalls);
       final cached = [...localMessages, ..._callLogMessages]
+        ..removeWhere((message) => _deletedIds.contains(message.id))
         ..sort((a, b) => a.createdAt.compareTo(b.createdAt));
       if (cached.isNotEmpty) {
         setState(() {
@@ -576,6 +580,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
 
       if (messagesChanged || callsChanged || _chatOffline || _loading || _outbox.isNotEmpty) {
         final combined = [..._syncedMessages, ..._callLogMessages]
+          ..removeWhere((message) => _deletedIds.contains(message.id))
           ..sort((a, b) => a.createdAt.compareTo(b.createdAt));
         final wasAtBottom = !_scrollCtrl.hasClients ||
             (_scrollCtrl.position.extentBefore < 24 &&
@@ -625,7 +630,9 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
       }
       if (callsChanged && mounted) {
         _callSnapshot = callSnapshot;
-        await LocalDatabaseService.instance.saveCallLogs(callHistory!);
+        await LocalDatabaseService.instance.saveCallLogs(callHistory!.where((row) {
+          return row is Map && row['id'] is int && !_deletedIds.contains(-(row['id'] as int));
+        }).toList());
       }
     } catch (error) {
       if (kDebugMode) debugPrint('Could not refresh chat: $error');
@@ -1152,6 +1159,12 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
       return;
     }
 
+    final reply = _replyingTo;
+    if (reply != null) {
+      final excerpt = reply.content.replaceAll(RegExp(r'\s+'), ' ').trim();
+      final quote = excerpt.characters.take(100).toString();
+      text = '> $quote${quote == excerpt ? '' : '…'}\n$text';
+    }
     final pending = _PendingChatMessage(Message(
       id: -DateTime.now().microsecondsSinceEpoch,
       senderId: myId,
@@ -1356,6 +1369,53 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
   }
 
   // ── Message options ───────────────────────────────────────────────────────
+  Future<void> _deleteEntry(Message msg, {required bool forEveryone}) async {
+    final isCall = msg.id < 0;
+    try {
+      if (forEveryone) {
+        final deleted = isCall
+            ? await ApiService.deleteCallSession(-msg.id, token: _userToken)
+            : await ApiService.deleteMessage(msg.id, token: _userToken);
+        if (!deleted) {
+          _toast('Could not delete for everyone. Try again.', isError: true);
+          return;
+        }
+      } else {
+        final prefs = await SharedPreferences.getInstance();
+        final hidden = prefs.getStringList(_hiddenEntriesKey) ?? <String>[];
+        final saved = await prefs.setStringList(
+          _hiddenEntriesKey,
+          {...hidden, msg.id.toString()}.toList(),
+        );
+        if (!saved) {
+          _toast('Could not delete on this device. Try again.', isError: true);
+          return;
+        }
+      }
+      if (mounted) {
+        setState(() {
+          _deletedIds.add(msg.id);
+          _messages.removeWhere((item) => item.id == msg.id);
+          _refreshSearchMatches();
+          if (_replyingTo?.id == msg.id) _replyingTo = null;
+          if (_editingMsg?.id == msg.id) {
+            _editingMsg = null;
+            _restoreComposerDraft();
+          }
+        });
+      }
+      final cache = LocalDatabaseService.instance;
+      if (isCall) {
+        await cache.deleteCallLog(-msg.id);
+      } else {
+        await cache.deleteMessage(msg.id);
+      }
+      _toast(forEveryone ? 'Deleted for everyone' : 'Deleted on this device');
+    } catch (_) {
+      _toast('Could not delete. Try again.', isError: true);
+    }
+  }
+
   void _showMsgOptions(Message msg) {
     final isMe = msg.senderId == _myId;
     showModalBottomSheet(
@@ -2361,20 +2421,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
               ctx,
               Icons.delete_outline_rounded,
               'Delete for me',
-              () async {
-                setState(() {
-                  _deletedIds.add(msg.id);
-                  _messages.removeWhere((m) => m.id == msg.id);
-                });
-                if (msg.id < 0) {
-                  await LocalDatabaseService.instance.deleteCallLog(-msg.id);
-                  await ApiService.deleteCallSession(-msg.id, token: _userToken);
-                } else {
-                  await LocalDatabaseService.instance.deleteMessage(msg.id);
-                  await ApiService.deleteMessage(msg.id, token: _userToken);
-                }
-                _toast("Call log deleted");
-              },
+              () => _deleteEntry(msg, forEveryone: false),
               color: Colors.redAccent,
             ),
 
@@ -2382,24 +2429,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
               ctx,
               Icons.delete_forever_rounded,
               'Delete for everyone',
-              () async {
-                setState(() {
-                  _deletedIds.add(msg.id);
-                  _messages.removeWhere((m) => m.id == msg.id);
-                });
-                bool success = false;
-                if (msg.id < 0) {
-                  await LocalDatabaseService.instance.deleteCallLog(-msg.id);
-                  success = await ApiService.deleteCallSession(-msg.id, token: _userToken);
-                } else {
-                  await LocalDatabaseService.instance.deleteMessage(msg.id);
-                  success = await ApiService.deleteMessage(msg.id, token: _userToken);
-                }
-                if (success) {
-                  await _loadMessages();
-                  _toast("Call log deleted from database");
-                }
-              },
+              () => _deleteEntry(msg, forEveryone: true),
               color: Colors.redAccent,
             ),
           ],
@@ -2802,33 +2832,14 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin, 
             ctx,
             Icons.delete_outline_rounded,
             'Delete for me',
-            () async {
-              setState(() {
-                _deletedIds.add(msg.id);
-                _messages.removeWhere((m) => m.id == msg.id);
-              });
-              await LocalDatabaseService.instance.deleteMessage(msg.id);
-              await ApiService.deleteMessage(msg.id, token: _userToken);
-              _toast("Message deleted");
-            },
+            () => _deleteEntry(msg, forEveryone: false),
             color: Colors.redAccent,
           ),
           _sheetAction(
             ctx,
             Icons.delete_forever_rounded,
             'Delete for everyone',
-            () async {
-              setState(() {
-                _deletedIds.add(msg.id);
-                _messages.removeWhere((m) => m.id == msg.id);
-              });
-              await LocalDatabaseService.instance.deleteMessage(msg.id);
-              final success = await ApiService.deleteMessage(msg.id, token: _userToken);
-              if (success) {
-                await _loadMessages();
-                _toast("Message deleted from database");
-              }
-            },
+            () => _deleteEntry(msg, forEveryone: true),
             color: Colors.redAccent,
           ),
         ],

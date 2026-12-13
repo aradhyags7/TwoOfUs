@@ -87,13 +87,6 @@ class _TwoOfUsAppState extends State<TwoOfUsApp> with WidgetsBindingObserver {
     ThemeController.updateSystemUiOverlay();
     SecurityService.refreshPasscodeState();
     SecurityService.resetInactivityTimer();
-    CallService.startIncomingCallWatcher();
-
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && navigatorKey.currentContext != null) {
-        CallNotificationService.instance.checkAndPromptFullScreenIntent(navigatorKey.currentContext!);
-      }
-    });
   }
 
   @override

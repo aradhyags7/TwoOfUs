@@ -6,12 +6,15 @@ import 'package:flutter/material.dart';
 import 'api_service.dart';
 import 'call_notification_service.dart';
 import 'call_service.dart';
+import '../utils/session.dart';
 
 /// Top-level background message handler invoked by Firebase Messaging when app
 /// is backgrounded or killed/terminated.
 @pragma('vm:entry-point')
 Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
   WidgetsFlutterBinding.ensureInitialized();
+  final token = await Session.getToken();
+  if (token == null || Session.isTokenExpired(token)) return;
   // Ensure notification channels and native platform plugins are initialized inside background isolate
   await CallNotificationService.instance.initialize();
 
@@ -27,7 +30,6 @@ Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
         return;
       }
       CallService.markCallHandled(callId);
-      await CallNotificationService.markCallPersistentlyHandled(callId);
 
       final callerName = data['caller_name']?.toString() ?? 'Partner';
       final callType = data['call_type']?.toString() ?? 'voice';
@@ -67,7 +69,7 @@ class FcmClientService {
       // Handle foreground FCM data messages
       FirebaseMessaging.onMessage.listen((RemoteMessage message) {
         final data = message.data;
-        if (data['type'] == 'incoming_call') {
+        if (CallService.isWatching && data['type'] == 'incoming_call') {
           final callId = int.tryParse(data['call_id']?.toString() ?? '') ?? 0;
           if (callId > 0) {
             if (CallService.isCallAlreadyHandled(callId)) {

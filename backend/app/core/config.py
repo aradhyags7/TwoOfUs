@@ -48,16 +48,133 @@ class Settings:
     BREVO_API_KEY = os.getenv("BREVO_API_KEY", "")
     SENDGRID_API_KEY = os.getenv("SENDGRID_API_KEY", "")
 
+    @staticmethod
+    def _env_bool(name: str, default: bool) -> bool:
+        raw = os.getenv(name)
+        if raw is None or raw.strip() == "":
+            return default
+        return raw.strip().lower() in ("true", "1", "yes")
+
+    @staticmethod
+    def is_production() -> bool:
+        return (
+            os.getenv("ENV", "").strip().lower() == "production"
+            or os.getenv("RENDER", "").strip().lower() == "true"
+        )
+
+    @staticmethod
+    def is_render() -> bool:
+        return os.getenv("RENDER", "").strip().lower() == "true"
+
+    @property
+    def ENVIRONMENT(self) -> str:
+        return "production" if self.is_production() else os.getenv("ENV", "development").strip().lower()
+
+    @property
+    def REDIS_URL(self) -> str:
+        return os.getenv("REDIS_URL", "").strip()
+
+    @property
+    def RATE_LIMIT_FAIL_CLOSED(self) -> bool:
+        return self._env_bool("RATE_LIMIT_FAIL_CLOSED", self.is_production())
+
+    @property
+    def RATE_LIMIT_REQUIRE_REDIS(self) -> bool:
+        return self._env_bool("RATE_LIMIT_REQUIRE_REDIS", self.is_production())
+
+    @property
+    def TRUSTED_PROXY_IPS(self) -> list[str]:
+        raw = os.getenv("TRUSTED_PROXY_IPS", "")
+        return [x.strip() for x in raw.split(",") if x.strip()]
+
+    @property
+    def TRUSTED_PROXY_HOPS(self) -> int:
+        raw = os.getenv("TRUSTED_PROXY_HOPS", "").strip()
+        if raw.isdigit():
+            return int(raw)
+        return 1 if self.is_render() else 0
+
+    @property
+    def ANDROID_REQUIRE_ATTESTATION(self) -> bool:
+        override = self.__dict__.get("_override_android_require_attestation")
+        if override is not None:
+            return bool(override)
+        return self._env_bool("ANDROID_REQUIRE_ATTESTATION", self.is_production())
+
+    @ANDROID_REQUIRE_ATTESTATION.setter
+    def ANDROID_REQUIRE_ATTESTATION(self, value: bool) -> None:
+        self.__dict__["_override_android_require_attestation"] = bool(value)
+
+    @property
+    def ANDROID_ATTESTATION_STRICT_CRL(self) -> bool:
+        override = self.__dict__.get("_override_android_strict_crl")
+        if override is not None:
+            return bool(override)
+        return self._env_bool("ANDROID_ATTESTATION_STRICT_CRL", self.is_production())
+
+    @ANDROID_ATTESTATION_STRICT_CRL.setter
+    def ANDROID_ATTESTATION_STRICT_CRL(self, value: bool) -> None:
+        self.__dict__["_override_android_strict_crl"] = bool(value)
+
+    @property
+    def ANDROID_REQUIRE_VERIFIED_BOOT(self) -> bool:
+        override = self.__dict__.get("_override_android_verified_boot")
+        if override is not None:
+            return bool(override)
+        return self._env_bool("ANDROID_REQUIRE_VERIFIED_BOOT", self.is_production())
+
+    @ANDROID_REQUIRE_VERIFIED_BOOT.setter
+    def ANDROID_REQUIRE_VERIFIED_BOOT(self, value: bool) -> None:
+        self.__dict__["_override_android_verified_boot"] = bool(value)
+
+    @property
+    def ANDROID_EXPECTED_PACKAGE_NAMES(self) -> set[str]:
+        raw = os.getenv("ANDROID_EXPECTED_PACKAGE_NAMES", "")
+        return {x.strip() for x in raw.split(",") if x.strip()}
+
+    @property
+    def ANDROID_EXPECTED_SIGNING_DIGESTS(self) -> set[str]:
+        raw = os.getenv("ANDROID_EXPECTED_SIGNING_DIGESTS", "")
+        return {x.strip().lower().replace(":", "") for x in raw.split(",") if x.strip()}
+
+    @property
+    def ANDROID_ATTESTATION_TRUSTED_ROOTS(self) -> set[str]:
+        raw = os.getenv("ANDROID_ATTESTATION_TRUSTED_ROOTS", "")
+        return {x.strip().lower().replace(":", "") for x in raw.split(",") if x.strip()}
+
 
 settings = Settings()
 
-# ── Production secret guard ───────────────────────────────────────────────────
-# Fail fast if the app is started in production with the well-known fallback
-# JWT secret. Without this check a misconfigured deployment would silently
-# allow any attacker who knows the public source code to forge valid JWTs.
-_env = os.getenv("ENV", "").lower()
-if _env == "production" and settings.SECRET_KEY == _FALLBACK_SECRET:
-    raise RuntimeError(
-        "[SECURITY] SECRET_KEY is set to the insecure fallback value. "
-        "Set a strong, random SECRET_KEY in your production environment before starting the server."
-    )
+
+def validate_production_security_config() -> None:
+    """Fail fast in production if mandatory security settings are missing or weakened."""
+    if not settings.is_production():
+        return
+    if settings.SECRET_KEY == _FALLBACK_SECRET:
+        raise RuntimeError(
+            "[SECURITY] SECRET_KEY is set to the insecure fallback value. "
+            "Set a strong, random SECRET_KEY in your production environment before starting the server."
+        )
+    if not settings.ANDROID_REQUIRE_ATTESTATION:
+        raise RuntimeError(
+            "[SECURITY] ANDROID_REQUIRE_ATTESTATION cannot be disabled in production."
+        )
+    if not settings.ANDROID_ATTESTATION_STRICT_CRL:
+        raise RuntimeError(
+            "[SECURITY] ANDROID_ATTESTATION_STRICT_CRL cannot be disabled in production."
+        )
+    if not settings.ANDROID_EXPECTED_PACKAGE_NAMES:
+        raise RuntimeError(
+            "[SECURITY] ANDROID_EXPECTED_PACKAGE_NAMES is required in production."
+        )
+    if not settings.ANDROID_EXPECTED_SIGNING_DIGESTS:
+        raise RuntimeError(
+            "[SECURITY] ANDROID_EXPECTED_SIGNING_DIGESTS is required in production."
+        )
+    if settings.RATE_LIMIT_REQUIRE_REDIS and not settings.REDIS_URL:
+        raise RuntimeError(
+            "[SECURITY] REDIS_URL is required when RATE_LIMIT_REQUIRE_REDIS=true in production."
+        )
+
+
+validate_production_security_config()

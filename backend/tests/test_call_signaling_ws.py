@@ -36,14 +36,15 @@ def override_get_db():
     finally:
         db.close()
 
-app.dependency_overrides[get_db] = override_get_db
-app.dependency_overrides[core_get_db] = override_get_db
 client = TestClient(app)
 
 
 class WebSocketCallSignalingTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls._prev_overrides = dict(app.dependency_overrides)
+        app.dependency_overrides[get_db] = override_get_db
+        app.dependency_overrides[core_get_db] = override_get_db
         Base.metadata.drop_all(bind=engine)
         Base.metadata.create_all(bind=engine)
 
@@ -65,7 +66,10 @@ class WebSocketCallSignalingTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.server.should_exit = True
+        app.dependency_overrides.clear()
+        app.dependency_overrides.update(cls._prev_overrides)
         Base.metadata.drop_all(bind=engine)
+        engine.dispose()
         if os.path.exists("test_call_signaling_ws.db"):
             try:
                 os.remove("test_call_signaling_ws.db")
@@ -270,19 +274,21 @@ class WebSocketCallSignalingTests(unittest.TestCase):
         print("  [PASS] Full end-to-end WebRTC signaling lifecycle (invite -> offer -> answer -> ICE -> end)")
 
     def test_07_device_push_token_and_turn_credentials(self):
-        """Tests FCM device push token registration and TURN credentials generation."""
+        """Tests FCM device push token registration and TURN credentials generation via Authorization headers."""
         u1, t1 = self.create_test_user("device_u1@test.com", "device_u1")
+        headers = {"Authorization": f"Bearer {t1}"}
 
-        # 1. Register push token
+        # 1. Register push token via Bearer header
         reg_res = client.post(
-            f"/call/device-token?token={t1}",
-            json={"token": "SAMPLE_FCM_REGISTRATION_TOKEN_12345", "platform": "android"}
+            "/call/device-token",
+            headers=headers,
+            json={"token": "SAMPLE_FCM_REGISTRATION_TOKEN_12345", "platform": "android"},
         )
         self.assertEqual(reg_res.status_code, 200)
         self.assertEqual(reg_res.json()["status"], "registered")
 
-        # 2. Get TURN credentials
-        turn_res = client.get(f"/call/turn-credentials?token={t1}")
+        # 2. Get TURN credentials via Bearer header
+        turn_res = client.get("/call/turn-credentials", headers=headers)
         self.assertEqual(turn_res.status_code, 200)
         turn_data = turn_res.json()
         self.assertIn("username", turn_data)
@@ -290,12 +296,14 @@ class WebSocketCallSignalingTests(unittest.TestCase):
         self.assertTrue(len(turn_data["uris"]) >= 3)
         self.assertIn("stun:stun.l.google.com:19302", turn_data["uris"])
 
-        # 3. Unregister push token
+        # 3. Unregister push token separating push token param from Authorization header
         del_res = client.delete(
-            f"/call/device-token?token=SAMPLE_FCM_REGISTRATION_TOKEN_12345&auth_token={t1}"
+            "/call/device-token?push_token=SAMPLE_FCM_REGISTRATION_TOKEN_12345",
+            headers=headers,
         )
         self.assertEqual(del_res.status_code, 200)
         self.assertEqual(del_res.json()["status"], "unregistered")
+        self.assertTrue(del_res.json()["deleted"])
         print("  [PASS] Device push token lifecycle and STUN/TURN credentials verified")
 
     def test_08_call_ticket_auth_and_debug_endpoint(self):

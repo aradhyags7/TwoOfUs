@@ -40,6 +40,7 @@ client = TestClient(app)
 class Tier1SecurityUnitTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls._prev_overrides = dict(app.dependency_overrides)
         app.dependency_overrides[get_db] = override_get_db
         Base.metadata.drop_all(bind=engine)
         Base.metadata.create_all(bind=engine)
@@ -68,7 +69,9 @@ class Tier1SecurityUnitTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         app.dependency_overrides.clear()
+        app.dependency_overrides.update(cls._prev_overrides)
         Base.metadata.drop_all(bind=engine)
+        engine.dispose()
         if os.path.exists("./test_tier1_security.db"):
             try:
                 os.remove("./test_tier1_security.db")

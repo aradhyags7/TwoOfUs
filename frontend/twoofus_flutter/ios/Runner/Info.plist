@@ -68,6 +68,8 @@
 	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>TwoOfUs requires camera access for secure end-to-end encrypted video calls.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>TwoOfUs uses Face ID with Secure Enclave hardware keys to verify your identity during sign-in and biometric credential enrollment.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>TwoOfUs requires microphone access for voice and video calls.</string>
 	<key>UIBackgroundModes</key>

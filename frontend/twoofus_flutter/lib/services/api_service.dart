@@ -375,6 +375,44 @@ class ApiService {
 
   static const Duration defaultTimeout = Duration(seconds: 35);
 
+  @visibleForTesting
+  static http.Client? testHttpClient;
+
+  static Future<http.Response> _sendBiometricRequest(
+    String method,
+    Uri uri, {
+    Map<String, String>? headers,
+    Object? body,
+    Duration timeout = defaultTimeout,
+  }) async {
+    final client = testHttpClient ?? http.Client();
+    try {
+      switch (method) {
+        case 'GET':
+          return await client.get(uri, headers: headers).timeout(timeout);
+        case 'DELETE':
+          return await client.delete(uri, headers: headers).timeout(timeout);
+        case 'POST':
+        default:
+          return await client.post(uri, headers: headers, body: body).timeout(timeout);
+      }
+    } finally {
+      if (testHttpClient == null) {
+        client.close();
+      }
+    }
+  }
+
+  static String _safeDetailFromResponse(http.Response response, String fallback) {
+    try {
+      final decoded = jsonDecode(response.body);
+      if (decoded is Map && decoded['detail'] != null) {
+        return decoded['detail'].toString();
+      }
+    } catch (_) {}
+    return fallback;
+  }
+
   // =========================
   // LOGIN
   // =========================
@@ -546,7 +584,23 @@ class ApiService {
         ).timeout(defaultTimeout);
 
         if (response.statusCode == 200) {
-          return jsonDecode(response.body);
+          final decoded = jsonDecode(response.body);
+          if (decoded is Map<String, dynamic>) {
+            final email = decoded['email'];
+            String? masked = decoded['masked_email'] as String?;
+            if (masked == null && email is String && email.contains('@')) {
+              final parts = email.split('@');
+              final local = parts[0];
+              final prefix = local.length > 2 ? local.substring(0, 2) : local.substring(0, local.isNotEmpty ? 1 : 0);
+              masked = '$prefix***@${parts[1]}';
+            }
+            return {
+              ...decoded,
+              'success': decoded['success'] ?? true,
+              if (masked != null) 'masked_email': masked,
+            };
+          }
+          return {'success': true};
         } else {
           try {
             final err = jsonDecode(response.body);
@@ -588,7 +642,14 @@ class ApiService {
         ).timeout(defaultTimeout);
 
         if (response.statusCode == 200) {
-          return jsonDecode(response.body);
+          final decoded = jsonDecode(response.body);
+          if (decoded is Map<String, dynamic>) {
+            return {
+              ...decoded,
+              'success': decoded['success'] ?? true,
+            };
+          }
+          return {'success': true};
         } else {
           try {
             final err = jsonDecode(response.body);
@@ -1720,6 +1781,328 @@ class ApiService {
       return response.statusCode == 200;
     } catch (_) {
       return false;
+    }
+  }
+
+  // =========================
+  // AUTH STATE & HARDWARE BIOMETRIC SIGN-IN
+  // =========================
+
+  static Future<Map<String, dynamic>> getPairStatusWithAuthState(
+    int userId, {
+    String? token,
+  }) async {
+    try {
+      final headers = await _authHeaders(token: token, json: false);
+      final response = await _sendBiometricRequest(
+        'GET',
+        Uri.parse('$baseUrl/pair-status/$userId'),
+        headers: headers,
+        timeout: const Duration(milliseconds: 2500),
+      );
+      if (response.statusCode == 200) {
+        return {
+          'ok': true,
+          'unauthorized': false,
+          'data': jsonDecode(response.body),
+        };
+      }
+      if (response.statusCode == 401) {
+        return {'ok': false, 'unauthorized': true};
+      }
+      return {'ok': false, 'unauthorized': false};
+    } catch (_) {
+      return {'ok': false, 'unauthorized': false};
+    }
+  }
+
+  static Future<Map<String, dynamic>> reauthenticate({
+    String? password,
+    String? googleIdToken,
+    String? token,
+  }) async {
+    try {
+      final headers = await _authHeaders(token: token);
+      final body = <String, dynamic>{};
+      if (password != null && password.isNotEmpty) body['password'] = password;
+      if (googleIdToken != null && googleIdToken.isNotEmpty) {
+        body['google_id_token'] = googleIdToken;
+      }
+      final response = await _sendBiometricRequest(
+        'POST',
+        Uri.parse('$baseUrl/auth/reauthenticate'),
+        headers: headers,
+        body: jsonEncode(body),
+      );
+      if (response.statusCode == 200) {
+        return jsonDecode(response.body) as Map<String, dynamic>;
+      }
+      return {
+        'error': _safeDetailFromResponse(
+          response,
+          'Reauthentication failed (${response.statusCode}).',
+        ),
+        'status_code': response.statusCode,
+      };
+    } catch (_) {
+      return {
+        'error': 'Cannot connect to server. Please check your connection.',
+        'network_error': true,
+      };
+    }
+  }
+
+  static Future<Map<String, dynamic>?> biometricEnrollChallenge({
+    required String deviceId,
+    required String deviceName,
+    required String platform,
+    String? reauthToken,
+    String? token,
+  }) async {
+    try {
+      final headers = await _authHeaders(token: token);
+      if (reauthToken != null && reauthToken.isNotEmpty) {
+        headers['X-Reauth-Token'] = reauthToken;
+      }
+      final response = await _sendBiometricRequest(
+        'POST',
+        Uri.parse('$baseUrl/auth/biometric/enroll/challenge'),
+        headers: headers,
+        body: jsonEncode({
+          'device_id': deviceId,
+          'device_name': deviceName,
+          'platform': platform,
+        }),
+      );
+      if (response.statusCode == 200) {
+        return jsonDecode(response.body) as Map<String, dynamic>;
+      }
+      final detail = _safeDetailFromResponse(
+        response,
+        'Unable to start biometric enrollment (${response.statusCode}).',
+      );
+      return {
+        'error': detail,
+        'status_code': response.statusCode,
+        if (response.statusCode == 403 &&
+            detail.toLowerCase().contains('recent full authentication'))
+          'error_code': 'reauth_required',
+      };
+    } catch (_) {
+      return {
+        'error': 'Cannot connect to server. Please check your connection.',
+        'network_error': true,
+      };
+    }
+  }
+
+  static Future<Map<String, dynamic>?> biometricEnrollVerify({
+    required String challengeId,
+    required String credentialId,
+    required String publicKeySpki,
+    required String signature,
+    List<String> attestationChain = const [],
+    String? reauthToken,
+    String? token,
+  }) async {
+    try {
+      final headers = await _authHeaders(token: token);
+      if (reauthToken != null && reauthToken.isNotEmpty) {
+        headers['X-Reauth-Token'] = reauthToken;
+      }
+      final response = await _sendBiometricRequest(
+        'POST',
+        Uri.parse('$baseUrl/auth/biometric/enroll/verify'),
+        headers: headers,
+        body: jsonEncode({
+          'challenge_id': challengeId,
+          'credential_id': credentialId,
+          'public_key_spki': publicKeySpki,
+          'signature': signature,
+          'attestation_chain': attestationChain,
+        }),
+      );
+      if (response.statusCode == 200) {
+        return jsonDecode(response.body) as Map<String, dynamic>;
+      }
+      return {
+        'error': _safeDetailFromResponse(
+          response,
+          'Biometric enrollment verification failed (${response.statusCode}).',
+        ),
+        'status_code': response.statusCode,
+      };
+    } catch (_) {
+      return {
+        'error': 'Cannot connect to server. Please check your connection.',
+        'network_error': true,
+      };
+    }
+  }
+
+  static Future<Map<String, dynamic>?> biometricChallenge({
+    required String credentialId,
+    required int userId,
+  }) async {
+    try {
+      final response = await _sendBiometricRequest(
+        'POST',
+        Uri.parse('$baseUrl/auth/biometric/challenge'),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({
+          'credential_id': credentialId,
+          'user_id': userId,
+        }),
+      );
+      if (response.statusCode == 200) {
+        return jsonDecode(response.body) as Map<String, dynamic>;
+      }
+      return {
+        'error': _safeDetailFromResponse(
+          response,
+          'Biometric sign-in challenge failed (${response.statusCode}).',
+        ),
+        'status_code': response.statusCode,
+      };
+    } catch (_) {
+      return {
+        'error': 'Cannot connect to server. Please check your connection.',
+        'network_error': true,
+      };
+    }
+  }
+
+  static Future<Map<String, dynamic>?> biometricVerify({
+    required String challengeId,
+    required String credentialId,
+    required int userId,
+    required String signature,
+  }) async {
+    try {
+      final response = await _sendBiometricRequest(
+        'POST',
+        Uri.parse('$baseUrl/auth/biometric/verify'),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({
+          'challenge_id': challengeId,
+          'credential_id': credentialId,
+          'user_id': userId,
+          'signature': signature,
+        }),
+      );
+      if (response.statusCode == 200) {
+        return jsonDecode(response.body) as Map<String, dynamic>;
+      }
+      return {
+        'error': _safeDetailFromResponse(
+          response,
+          'Biometric verification failed (${response.statusCode}).',
+        ),
+        'status_code': response.statusCode,
+      };
+    } catch (_) {
+      return {
+        'error': 'Cannot connect to server. Please check your connection.',
+        'network_error': true,
+      };
+    }
+  }
+
+  static Future<List<Map<String, dynamic>>?> getBiometricCredentials({
+    String? token,
+  }) async {
+    try {
+      final headers = await _authHeaders(token: token, json: false);
+      final response = await _sendBiometricRequest(
+        'GET',
+        Uri.parse('$baseUrl/auth/biometric/credentials'),
+        headers: headers,
+      );
+      if (response.statusCode == 200) {
+        final decoded = jsonDecode(response.body);
+        if (decoded is List) {
+          return decoded
+              .whereType<Map>()
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList();
+        }
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<Map<String, dynamic>> revokeBiometricCredential({
+    required String credentialId,
+    String? reauthToken,
+    String? token,
+  }) async {
+    try {
+      final headers = await _authHeaders(token: token, json: false);
+      if (reauthToken != null && reauthToken.isNotEmpty) {
+        headers['X-Reauth-Token'] = reauthToken;
+      }
+      final response = await _sendBiometricRequest(
+        'DELETE',
+        Uri.parse('$baseUrl/auth/biometric/credentials/$credentialId'),
+        headers: headers,
+      );
+      if (response.statusCode == 200) {
+        return jsonDecode(response.body) as Map<String, dynamic>;
+      }
+      final detail = _safeDetailFromResponse(
+        response,
+        'Failed to revoke device (${response.statusCode}).',
+      );
+      return {
+        'error': detail,
+        'status_code': response.statusCode,
+        if (response.statusCode == 403 &&
+            detail.toLowerCase().contains('recent full authentication'))
+          'error_code': 'reauth_required',
+      };
+    } catch (_) {
+      return {
+        'error': 'Cannot connect to server. Please check your connection.',
+        'network_error': true,
+      };
+    }
+  }
+
+  static Future<Map<String, dynamic>> revokeAllBiometricCredentials({
+    String? reauthToken,
+    String? token,
+  }) async {
+    try {
+      final headers = await _authHeaders(token: token, json: false);
+      if (reauthToken != null && reauthToken.isNotEmpty) {
+        headers['X-Reauth-Token'] = reauthToken;
+      }
+      final response = await _sendBiometricRequest(
+        'DELETE',
+        Uri.parse('$baseUrl/auth/biometric/credentials'),
+        headers: headers,
+      );
+      if (response.statusCode == 200) {
+        return jsonDecode(response.body) as Map<String, dynamic>;
+      }
+      final detail = _safeDetailFromResponse(
+        response,
+        'Failed to revoke credentials (${response.statusCode}).',
+      );
+      return {
+        'error': detail,
+        'status_code': response.statusCode,
+        if (response.statusCode == 403 &&
+            detail.toLowerCase().contains('recent full authentication'))
+          'error_code': 'reauth_required',
+      };
+    } catch (_) {
+      return {
+        'error': 'Cannot connect to server. Please check your connection.',
+        'network_error': true,
+      };
     }
   }
 }

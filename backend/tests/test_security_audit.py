@@ -35,12 +35,13 @@ def override_get_db():
     finally:
         db.close()
 
-app.dependency_overrides[get_db] = override_get_db
 client = TestClient(app)
 
 class SecurityPenetrationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls._prev_overrides = dict(app.dependency_overrides)
+        app.dependency_overrides[get_db] = override_get_db
         Base.metadata.drop_all(bind=engine)
         Base.metadata.create_all(bind=engine)
 
@@ -50,7 +51,9 @@ class SecurityPenetrationTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         app.dependency_overrides.clear()
+        app.dependency_overrides.update(cls._prev_overrides)
         Base.metadata.drop_all(bind=engine)
+        engine.dispose()
         if os.path.exists("./test_security_audit.db"):
             try:
                 os.remove("./test_security_audit.db")
@@ -363,6 +366,9 @@ class SecurityPenetrationTests(unittest.TestCase):
         # 2. Request OTP with email
         req_res = client.post("/forgot-password", json={"email_or_username": "forgot_u1@twoofus.app"})
         self.assertEqual(req_res.status_code, 200)
+        req_body = req_res.json()
+        self.assertTrue(req_body.get("success"))
+        self.assertEqual(req_body.get("masked_email"), "fo***@twoofus.app")
         
         db = TestingSessionLocal()
         user_db = db.query(User).filter(User.email == "forgot_u1@twoofus.app").first()
@@ -391,6 +397,7 @@ class SecurityPenetrationTests(unittest.TestCase):
             json={"email_or_username": "forgot_u1", "reset_code": reset_code, "new_password": "NewSecretPassword123!"}
         )
         self.assertEqual(success_res.status_code, 200)
+        self.assertTrue(success_res.json().get("success"))
 
         # 6. Verify old password fails and new password succeeds on /login
         old_login = client.post("/login", json={"email": "forgot_u1@twoofus.app", "password": "OldSecretPassword123!"})

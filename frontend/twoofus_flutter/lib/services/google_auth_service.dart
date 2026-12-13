@@ -75,4 +75,22 @@ class GoogleAuthService {
       await _googleSignIn.signOut();
     } catch (_) {}
   }
+
+  /// Obtains a fresh Google ID token for high-risk reauthentication (e.g.
+  /// biometric enrollment or credential revocation) for Google accounts.
+  static Future<String?> obtainGoogleIdTokenForReauth() async {
+    try {
+      try {
+        if (await _googleSignIn.isSignedIn()) {
+          await _googleSignIn.signOut();
+        }
+      } catch (_) {}
+      final GoogleSignInAccount? account = await _googleSignIn.signIn();
+      if (account == null) return null;
+      final auth = await account.authentication;
+      return auth.idToken;
+    } catch (_) {
+      return null;
+    }
+  }
 }

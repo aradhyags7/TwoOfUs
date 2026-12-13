@@ -29,4 +29,5 @@ class User(Base):
     email_2fa_otp: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     email_2fa_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     last_totp_time_step: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
-    last_seen: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    token_version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    last_seen: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
